@@ -1,0 +1,41 @@
+//! ArmBox 0.1 core library: image inspection, host/SoC detection,
+//! backend abstraction, VM lifecycle. No external dependencies.
+pub mod arm;
+pub mod backend;
+pub mod bench;
+pub mod bootset;
+pub mod beacon;
+pub mod beacon32;
+pub mod bootcheck;
+pub mod cli;
+pub mod config;
+pub mod diag;
+pub mod dtb;
+pub mod exec;
+pub mod gfx;
+pub mod guestlog;
+pub mod hw;
+pub mod hwdb;
+pub mod inflate;
+pub mod plan;
+pub mod image;
+pub mod log;
+pub mod monitor;
+pub mod qmp;
+pub mod resources;
+pub mod sha256;
+pub mod soc;
+pub mod storage;
+pub mod store;
+pub mod sys;
+pub mod tune;
+pub mod qga;
+pub mod integ;
+pub mod b64;
+pub mod validate;
+pub mod vmops;
+pub mod uefi;
+pub mod util;
+pub mod vm;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

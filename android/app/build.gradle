@@ -1,0 +1,51 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'org.armbox.app'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'org.armbox.app'
+        minSdk 24
+        // targetSdk <= 33 keeps things simple; executing a binary from nativeLibraryDir is allowed on every API level
+        targetSdk 33
+        versionCode 6
+        versionName '0.6.1'
+        ndk {
+            abiFilters 'arm64-v8a', 'armeabi-v7a'
+        }
+    }
+
+    buildTypes {
+        debug {
+            // debug keystore is generated automatically by the Android Gradle plugin
+            debuggable true
+        }
+    }
+
+    // The native `armbox` executable is shipped as lib/<abi>/libarmbox.so so that Android extracts it to
+    // nativeLibraryDir, the one app-owned location from which exec() is permitted (Android 10+).
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+
+    sourceSets {
+        main {
+            // reuse the tested, dependency-free client from the main repository instead of copying it
+            java.srcDirs += ['../../java']
+        }
+    }
+    // the desktop self-check lives next to the client and is not part of the app
+    tasks.withType(JavaCompile).configureEach {
+        exclude '**/ArmBoxClientCheck.java'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}

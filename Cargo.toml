@@ -1,0 +1,24 @@
+[package]
+name = "armbox"
+version = "0.6.1"
+edition = "2021"
+description = "ArmBox: lightweight ARM (AArch64, ARMv7, ARMv6) Linux guest virtualization manager"
+license = "MIT"
+
+[lib]
+name = "armbox"
+path = "src/lib.rs"
+
+[[bin]]
+name = "armbox"
+path = "src/main.rs"
+
+# Zero external dependencies by design (see docs/ARCHITECTURE.md).
+[dependencies]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
