@@ -44,5 +44,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Tools some tests assemble fixtures with (llvm-mc, python3, squashfs/ext tools)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq llvm squashfs-tools e2fsprogs python3 binutils
+          command -v llvm-mc || sudo ln -sf "$(ls /usr/bin/llvm-mc-* | head -n1)" /usr/local/bin/llvm-mc
+          llvm-mc --version | head -2
       - name: cargo test
         run: cargo test
