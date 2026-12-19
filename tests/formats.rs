@@ -1170,6 +1170,10 @@ fn deb_with_initramfs_and_bare_cpio() {
     std::fs::write(d.join("v6.s"), ".cpu arm1176jzf-s\n.arch armv6\n.text\nnop\n").unwrap();
     Command::new("llvm-mc").args(["-triple=armv6-linux-gnueabi", "-filetype=obj"]).arg(d.join("v6.s")).arg("-o").arg(root.join("bin/busybox")).status().unwrap();
     std::fs::write(root.join("os-release-src"), "x").unwrap();
+    // incompressible padding: the importer only treats an embedded initramfs as one above 1 KiB, and the size of
+    // llvm-mc'"'"'s object file (hence of the gzip) differs between LLVM versions
+    let pad: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+    std::fs::write(root.join("pad.bin"), pad).unwrap();
     std::fs::create_dir_all(root.join("etc")).unwrap();
     std::fs::write(root.join("etc/os-release"), "PRETTY_NAME=\"SliTaz test\"\n").unwrap();
     let sh = |c: &str| assert!(Command::new("sh").arg("-c").arg(c).current_dir(&d).status().unwrap().success(), "{}", c);
