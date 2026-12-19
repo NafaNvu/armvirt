@@ -1,4 +1,4 @@
-# ArmBox Android front end (0.6.1) — UNTESTED
+# ArmBox Android front end (0.6.2)
 
 A small debug APK that bundles the native `armbox` executable and shows the output of `version`, `hw`, `validate`,
 `compat`, `list` and `bench integ`. **It was written without an Android SDK/NDK and has never been built or run.**
@@ -22,3 +22,8 @@ Android 10+ forbids executing files from app-writable storage. Files packaged as
 Push this repository to GitHub, open **Actions → android-debug-apk → Run workflow**. When it finishes, download the
 `armbox-debug-apk` artifact (a zip containing `app-debug.apk`). The workflow is `.github/workflows/android.yml`;
 it has never run yet, so the first run may need a small fix: send the log.
+
+## 0.6.2 app changes
+- "Full report" button: device diagnostics (model, Android, ABIs, kernel, /dev/kvm, SELinux) + `version`, `hw`, `validate`, `compat`, `bench integ`.
+- "Share result" / "Copy result": send the output text back (this is how real-device results can be checked).
+- Status: 0.6.1 was installed and run on a real phone (`version` -> exit 0). The 0.6.2 buttons are built by CI but not yet seen on a device.

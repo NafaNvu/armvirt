@@ -567,3 +567,130 @@ fn bench_integ_runs_and_verifies() {
     assert!(out.contains("armbox-bench-integ/1") && out.contains("\"verified\":true") && !out.contains("\"verified\":false"), "{}", out);
     assert!(!cli(&root, &["bench", "integ", "--mb", "0"]).0);
 }
+
+// ------------------------------------------------------------------ 0.6.2: import safety, gzip, robustness
+
+fn tar_with(path: &Path, conf: &str, manifest: &str) {
+    let mut w = armbox::vmops::TarWriter::new(std::fs::File::create(path).unwrap());
+    w.add_bytes("armbox-export/vm.conf", conf.as_bytes()).unwrap();
+    w.add_bytes("armbox-export/manifest", manifest.as_bytes()).unwrap();
+    w.finish().unwrap();
+}
+
+#[test]
+fn import_refuses_archives_that_point_at_host_files_and_drops_host_devices() {
+    let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, store) = setup("safety");
+    std::env::set_var("ARMBOX_QEMU", stub(&root, &ALL_DEVS, true));
+    vm_with_disk(&root, &store, "orig", 2);
+    let conf = std::fs::read_to_string(store.vm_dir("orig").join("vm.conf")).unwrap();
+    // a disk path that is not part of the archive
+    let evil: String = conf.lines().map(|l| if l.starts_with("disk =") { "disk = /etc/hostname\n".to_string() } else { format!("{}\n", l) }).collect();
+    let a = root.join("evil.armbox");
+    tar_with(&a, &evil, "armbox-export 1\narmbox 0.6.2\nname evil\nconfig-only 1\n");
+    let store2 = Store::at(root.join("s2")).unwrap();
+    let e = armbox::vmops::import_vm(&store2, &a, Some("evil")).unwrap_err();
+    assert!(e.contains("refusing archive") && e.contains("/etc/hostname"), "{}", e);
+    assert!(!store2.vm_dir("evil").exists());
+    // shared folder / USB passthrough from an archive are dropped unless asked for
+    let share = root.join("hostdir");
+    std::fs::create_dir_all(&share).unwrap();
+    assert!(cli(&root, &["devices", "orig", "--add-share", &format!("{}:data", share.display()), "--usb", "on", "--add-usb-host", "1d6b:0002"]).0);
+    let out = root.join("withdev.armbox");
+    armbox::vmops::export_vm(&store, "orig", &out, true, false).unwrap();
+    let r = armbox::vmops::import_vm(&store2, &out, Some("safe")).unwrap();
+    assert!(r.cfg.extras.shares.is_empty() && r.cfg.extras.usb_host.is_empty() && r.cfg.extras.usb);
+    assert!(r.notes.iter().any(|n| n.contains("dropped 1 shared folder")), "{:?}", r.notes);
+    let r = armbox::vmops::import_vm_opts(&store2, &out, Some("kept"), true).unwrap();
+    assert_eq!(r.cfg.extras.shares.len(), 1);
+}
+
+#[test]
+fn gzip_export_roundtrip_and_corruption() {
+    if !std::path::Path::new("/usr/bin/gzip").exists() && !std::path::Path::new("/bin/gzip").exists() {
+        eprintln!("SKIPPED: no gzip");
+        return;
+    }
+    let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, store) = setup("gz");
+    std::env::set_var("PATH", "/usr/bin:/bin");
+    let disk = vm_with_disk(&root, &store, "z", 16);
+    let orig = std::fs::read(&disk).unwrap();
+    let plain = root.join("z.armbox");
+    let gz = root.join("z.armbox.gz");
+    armbox::vmops::export_vm(&store, "z", &plain, true, false).unwrap();
+    armbox::vmops::export_vm_opts(&store, "z", &gz, true, false, true).unwrap();
+    let (p, g) = (std::fs::metadata(&plain).unwrap().len(), std::fs::metadata(&gz).unwrap().len());
+    assert!(g < p / 4, "sparse disk should compress well: {} vs {}", g, p);
+    assert_eq!(&std::fs::read(&gz).unwrap()[..2], &[0x1f, 0x8b]);
+    let store2 = Store::at(root.join("s2")).unwrap();
+    let r = armbox::vmops::import_vm(&store2, &gz, Some("z2")).unwrap();
+    assert!(std::fs::read(r.cfg.disk.unwrap()).unwrap() == orig);
+    // truncated gzip must fail, leave nothing behind
+    let bytes = std::fs::read(&gz).unwrap();
+    std::fs::write(root.join("cut.gz"), &bytes[..bytes.len() / 2]).unwrap();
+    assert!(armbox::vmops::import_vm(&store2, &root.join("cut.gz"), Some("cut")).is_err());
+    assert!(!store2.vm_dir("cut").exists());
+    // flipped byte inside the gzip stream
+    let mut bad = bytes.clone();
+    let n = bad.len() / 2;
+    bad[n] ^= 0xff;
+    std::fs::write(root.join("bad.gz"), &bad).unwrap();
+    assert!(armbox::vmops::import_vm(&store2, &root.join("bad.gz"), Some("bad")).is_err());
+    assert!(std::fs::read_dir(store2.vm_dir("")).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".armbox-")));
+    // without gzip in PATH the export says so instead of writing a broken file
+    std::env::set_var("PATH", "");
+    let e = armbox::vmops::export_vm_opts(&store, "z", &root.join("nogz.armbox"), false, false, true).unwrap_err();
+    assert!(e.contains("gzip"), "{}", e);
+    assert!(!root.join("nogz.armbox").exists());
+}
+
+/// Importing damaged archives must return an error, never panic and never leave staging directories behind.
+#[test]
+fn import_survives_corrupted_archives() {
+    let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, store) = setup("fuzz");
+    vm_with_disk(&root, &store, "f", 1);
+    let out = root.join("f.armbox");
+    armbox::vmops::export_vm(&store, "f", &out, true, false).unwrap();
+    let good = std::fs::read(&out).unwrap();
+    let store2 = Store::at(root.join("s2")).unwrap();
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let (mut errs, mut oks) = (0, 0);
+    for i in 0..150 {
+        let mut b = good.clone();
+        match i % 3 {
+            0 => {
+                // damage a header region
+                let at = (next() as usize % (b.len() / 512)) * 512 + (next() as usize % 512);
+                b[at] ^= 1 << (next() % 8);
+            }
+            1 => {
+                let at = next() as usize % b.len();
+                b[at] = next() as u8;
+            }
+            _ => {
+                let cut = next() as usize % b.len();
+                b.truncate(cut);
+            }
+        }
+        let f = root.join(format!("m{}.armbox", i));
+        std::fs::write(&f, &b).unwrap();
+        match std::panic::catch_unwind(|| armbox::vmops::import_vm(&Store::at(std::env::temp_dir().join("armbox-fuzz-dummy")).unwrap(), &f, None).is_ok()) {
+            Ok(_) => {}
+            Err(_) => panic!("import panicked on mutation {}", i),
+        }
+        match armbox::vmops::import_vm(&store2, &f, Some(&format!("m{}", i))) {
+            Ok(_) => oks += 1,
+            Err(_) => errs += 1,
+        }
+    }
+    assert!(errs > 100, "most mutations must be detected ({} errors, {} accepted)", errs, oks);
+    assert!(std::fs::read_dir(store2.vm_dir("")).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".armbox-")), "staging dir left behind");
+}

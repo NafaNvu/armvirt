@@ -1,12 +1,19 @@
 package org.armbox.app;
 
 import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.Intent;
+import android.os.Build;
 import android.os.Bundle;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileReader;
 import java.util.HashMap;
 import java.util.Map;
 import org.armbox.ArmBoxClient;
@@ -17,7 +24,7 @@ import org.armbox.ArmBoxClient;
  * information (`hw`, `validate`, `bench`) and what the binary can do without KVM (TCG emulation needs a QEMU
  * binary, which this APK does NOT bundle).
  *
- * UNTESTED: written without an Android SDK available; build it with ./gradlew assembleDebug and report errors.
+ * Built by CI (GitHub Actions). 0.6.1 was installed and ran on a real phone; the 0.6.2 additions (diagnostics, full report, share) are new.
  */
 public class MainActivity extends Activity {
     private TextView out;
@@ -39,6 +46,7 @@ public class MainActivity extends Activity {
         int pad = (int) (8 * getResources().getDisplayMetrics().density);
         root.setPadding(pad, pad, pad, pad);
         String[][] actions = {
+            {"Full report (run this)", "@report"},
             {"Version", "version"},
             {"Hardware (hw)", "hw"},
             {"Validate", "validate"},
@@ -50,9 +58,33 @@ public class MainActivity extends Activity {
             Button btn = new Button(this);
             btn.setText(a[0]);
             btn.setAllCaps(false);
-            btn.setOnClickListener(v -> run(a[1].split(" ")));
+            btn.setOnClickListener(v -> {
+                if (a[1].equals("@report")) report(); else run(a[1].split(" "));
+            });
             root.addView(btn);
         }
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        Button share = new Button(this);
+        share.setText("Share result");
+        share.setAllCaps(false);
+        share.setOnClickListener(v -> {
+            Intent i = new Intent(Intent.ACTION_SEND);
+            i.setType("text/plain");
+            i.putExtra(Intent.EXTRA_SUBJECT, "ArmBox report");
+            i.putExtra(Intent.EXTRA_TEXT, out.getText().toString());
+            startActivity(Intent.createChooser(i, "Share ArmBox result"));
+        });
+        Button copy = new Button(this);
+        copy.setText("Copy result");
+        copy.setAllCaps(false);
+        copy.setOnClickListener(v -> {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(ClipData.newPlainText("ArmBox", out.getText().toString()));
+        });
+        row.addView(share, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(copy, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        root.addView(row);
         out = new TextView(this);
         out.setTypeface(android.graphics.Typeface.MONOSPACE);
         out.setTextSize(11);
@@ -75,6 +107,50 @@ public class MainActivity extends Activity {
                 text = "failed to run: " + e;
             }
             final String shown = text;
+            runOnUiThread(() -> out.setText(shown));
+        }).start();
+    }
+
+    private static String readFirstLine(String path) {
+        try (BufferedReader r = new BufferedReader(new FileReader(path))) {
+            String l = r.readLine();
+            return l == null ? "(empty)" : l.trim();
+        } catch (Exception e) {
+            return "unreadable (" + e.getClass().getSimpleName() + ")";
+        }
+    }
+
+    /** Facts about the phone that decide what ArmBox can do here. Read-only, no root. */
+    private String diagnostics() {
+        StringBuilder sb = new StringBuilder("== device ==\n");
+        sb.append("model: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n');
+        sb.append("android: ").append(Build.VERSION.RELEASE).append(" (sdk ").append(Build.VERSION.SDK_INT).append(")\n");
+        sb.append("abis: ").append(String.join(",", Build.SUPPORTED_ABIS)).append('\n');
+        sb.append("kernel: ").append(System.getProperty("os.version")).append('\n');
+        File kvm = new File("/dev/kvm");
+        sb.append("/dev/kvm: ").append(kvm.exists() ? "exists, readable=" + kvm.canRead() + " writable=" + kvm.canWrite() : "absent").append('\n');
+        sb.append("selinux enforce: ").append(readFirstLine("/sys/fs/selinux/enforce")).append(" (1=enforcing)\n");
+        sb.append("native lib dir: ").append(getApplicationInfo().nativeLibraryDir).append('\n');
+        sb.append("note: apps cannot use KVM on stock Android; this APK has no QEMU, so no guest can be started here.\n");
+        return sb.toString();
+    }
+
+    private void report() {
+        out.setText("building report (takes a few seconds) ...");
+        new Thread(() -> {
+            StringBuilder sb = new StringBuilder("ArmBox full report\n").append(diagnostics());
+            String[][] steps = {{"version"}, {"hw"}, {"validate"}, {"compat"}, {"bench", "integ", "--mb", "8"}};
+            for (String[] st : steps) {
+                sb.append("\n== armbox ").append(String.join(" ", st)).append(" ==\n");
+                try {
+                    ArmBoxClient.Result r = client.run(st);
+                    sb.append("exit ").append(r.exitCode).append('\n').append(r.stdout);
+                    if (!r.stderr.isEmpty()) sb.append("[stderr]\n").append(r.stderr);
+                } catch (Exception e) {
+                    sb.append("failed to run: ").append(e).append('\n');
+                }
+            }
+            final String shown = sb.toString();
             runOnUiThread(() -> out.setText(shown));
         }).start();
     }

@@ -56,7 +56,7 @@ USAGE: armbox <command> [options]
   guest <vm> ping|info|exec -- CMD|push HOST GUEST [--verify]|pull GUEST HOST   guest-agent client (needs agent on + qemu-guest-agent in the guest)
   snapshot <vm> create|list|restore|delete [NAME]   file-level snapshots of a STOPPED VM (sparse-aware)
   clone <vm> <new> [--ssh-port N]                   independent copy of a stopped VM
-  export <vm> FILE [--no-image] [--config-only] / import-vm FILE [--name N]   portable archive, SHA-256 verified
+  export <vm> FILE [--no-image] [--config-only] [--gzip] / import-vm FILE [--name N] [--keep-devices]   portable archive, SHA-256 verified (--gzip needs the system gzip)
   backup <vm> [create|list|restore STAMP]           vm.conf backups
   suspend <vm> [--disk] / resume <vm> [--discard]   pause (QMP) or save RAM to disk (QEMU migration); needs a QMP socket
   tune <vm> [--mem MB] [--pin CPULIST | --unpin | --affinity auto|performance|efficiency|balanced] [--cpu-quota PCT]

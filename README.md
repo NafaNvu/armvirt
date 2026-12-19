@@ -265,6 +265,18 @@ archive. A guest cloned from another keeps its hostname, machine-id and SSH host
 for the same QEMU version, `vm.conf` and untouched disk (guarded by a config hash and disk size/mtime; the state file
 is single-use). Port forwards need `net = user`. Listening on `0.0.0.0` must be requested explicitly.
 
-## ArmBox 0.6.1 — Android front end (untested)
+## ArmBox 0.6.1 — Android front end (installed on a phone; runs `version`)
 `android/` contains a Gradle project (Java) for a debug APK that bundles the native binary and shows `hw`, `validate`,
 `bench integ` etc. It was **never built** (no Android SDK/NDK/Rust Android targets here): see `android/README.md`.
+
+## ArmBox 0.6.2 — fixes and Android report
+
+Changed:
+- **Import safety (tested):** `import-vm` refuses an archive whose `vm.conf` points disk/cdrom/kernel/initrd/dtb/firmware at a host path outside the archive. Shared folders and USB passthrough from an archive are dropped by default (`--keep-devices` keeps them).
+- **gzip (tested, needs system `gzip`):** `export VM out.armbox.gz --gzip`; `import-vm` auto-detects gzip; truncated/corrupt streams are rejected and leave no staging directory.
+- **Robustness (tested):** 150 randomly corrupted archives: import returns errors, never panics.
+- **resume:** the saved state file is only consumed after QEMU actually launched (before, a failed launch lost it). Simulated (fake QEMU), not tested with a real guest.
+- **clone:** the SSH-port note is only printed when the source had an SSH port.
+- **Android app:** diagnostics, "Full report", Share/Copy (see `android/README.md`).
+
+Still unsupported: dynamic runtime resolution change, virtiofs, live snapshots, GPU passthrough, KVM in Android apps, bundled QEMU. Still unvalidated: every real-guest behavior listed under 0.6.

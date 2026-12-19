@@ -224,8 +224,9 @@ pub fn clone_vm(store: &Store, src: &str, dst: &str, o: &CloneOpts) -> Result<(V
         let (from, to) = (sdir.clone(), ddir.clone());
         cfg.name = dst.into();
         map_paths(&mut cfg, &|p| p.strip_prefix(&from).map(|r| to.join(r)).unwrap_or_else(|_| p.to_path_buf()));
+        let had_ssh = cfg.ssh_port.is_some();
         cfg.ssh_port = o.ssh_port;
-        if o.ssh_port.is_none() && cfg.ssh_port != Some(0) {
+        if o.ssh_port.is_none() && had_ssh {
             notes.push("ssh_port cleared (the original keeps its host port); set one with `armbox clone --ssh-port`".into());
         }
         if !cfg.extras.forwards.is_empty() {
@@ -376,6 +377,9 @@ impl<R: Read> TarReader<R> {
     pub fn new(r: R) -> Self {
         TarReader { r }
     }
+    pub fn into_inner(self) -> R {
+        self.r
+    }
     /// Next regular-file entry, or None at the end. The caller must consume the data with `read_entry`.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<TarEntry>, String> {
@@ -443,13 +447,31 @@ pub struct ExportReport {
 }
 
 pub fn export_vm(store: &Store, name: &str, out: &Path, with_image: bool, config_only: bool) -> Result<ExportReport, String> {
+    export_vm_opts(store, name, out, with_image, config_only, false)
+}
+
+fn find_gzip() -> Result<PathBuf, String> {
+    crate::util::find_in_path("gzip").ok_or_else(|| "gzip was not found in PATH: export without --gzip, or install gzip".to_string())
+}
+
+/// `gzip`: compress through the system `gzip` (no compressor is built into ArmBox). Import detects gzip by magic.
+pub fn export_vm_opts(store: &Store, name: &str, out: &Path, with_image: bool, config_only: bool, gzip: bool) -> Result<ExportReport, String> {
     let dir = require_stopped(store, name)?;
     let cfg = crate::vm::load(store, name)?;
     let mut notes = vec![];
     let tmp = out.with_extension("armbox-part");
     let f = File::create(&tmp).map_err(|e| format!("{}: {}", out.display(), e))?;
+    let mut gz_child: Option<std::process::Child> = None;
+    let sink: Box<dyn Write> = if gzip {
+        let mut c = std::process::Command::new(find_gzip()?).arg("-c").stdin(std::process::Stdio::piped()).stdout(f).stderr(std::process::Stdio::null()).spawn().map_err(|e| format!("cannot start gzip: {}", e))?;
+        let stdin = c.stdin.take().ok_or("gzip stdin unavailable")?;
+        gz_child = Some(c);
+        Box::new(stdin)
+    } else {
+        Box::new(f)
+    };
     let res = (|| -> Result<ExportReport, String> {
-        let mut tw = TarWriter::new(std::io::BufWriter::with_capacity(BLOCK, f));
+        let mut tw = TarWriter::new(std::io::BufWriter::with_capacity(BLOCK, sink));
         let mut portable = cfg.clone();
         let (d, img) = (dir.clone(), cfg.image.clone());
         map_paths(&mut portable, &|p| {
@@ -500,6 +522,19 @@ pub fn export_vm(store: &Store, name: &str, out: &Path, with_image: bool, config
         tw.finish()?;
         Ok(ExportReport { files: count, bytes, image_included, notes })
     })();
+    // closing the writer (dropped with the closure) ends gzip's input; wait for it and check it succeeded
+    let res = match (res, gz_child) {
+        (Ok(r), Some(mut c)) => match c.wait() {
+            Ok(st) if st.success() => Ok(r),
+            _ => Err("gzip failed while compressing the export".to_string()),
+        },
+        (Err(e), Some(mut c)) => {
+            let _ = c.kill();
+            let _ = c.wait();
+            Err(e)
+        }
+        (r, None) => r,
+    };
     match res {
         Ok(r) => {
             fs::rename(&tmp, out).map_err(|e| e.to_string())?;
@@ -537,8 +572,26 @@ pub struct ImportReport {
 }
 
 pub fn import_vm(store: &Store, archive: &Path, new_name: Option<&str>) -> Result<ImportReport, String> {
-    let f = File::open(archive).map_err(|e| format!("{}: {}", archive.display(), e))?;
-    let mut tr = TarReader::new(std::io::BufReader::with_capacity(BLOCK, f));
+    import_vm_opts(store, archive, new_name, false)
+}
+
+/// `keep_devices`: keep host-touching devices (shared folders, USB passthrough) from the archive. By default they
+/// are DROPPED: an archive from someone else must not be able to hand its guest a host directory.
+pub fn import_vm_opts(store: &Store, archive: &Path, new_name: Option<&str>, keep_devices: bool) -> Result<ImportReport, String> {
+    let mut f = File::open(archive).map_err(|e| format!("{}: {}", archive.display(), e))?;
+    let mut magic = [0u8; 2];
+    let gz = f.read_exact(&mut magic).is_ok() && magic == [0x1f, 0x8b];
+    f.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    let mut gz_child: Option<std::process::Child> = None;
+    let src: Box<dyn Read> = if gz {
+        let mut c = std::process::Command::new(find_gzip()?).arg("-dc").stdin(f).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().map_err(|e| format!("cannot start gzip: {}", e))?;
+        let out = c.stdout.take().ok_or("gzip stdout unavailable")?;
+        gz_child = Some(c);
+        Box::new(out)
+    } else {
+        Box::new(f)
+    };
+    let mut tr = TarReader::new(std::io::BufReader::with_capacity(BLOCK, src));
     let stage = store.vm_dir(&tmp_name("import"));
     fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
     let mut notes = vec![];
@@ -642,6 +695,23 @@ pub fn import_vm(store: &Store, archive: &Path, new_name: Option<&str>) -> Resul
                 p.to_path_buf()
             }
         });
+        // An archive may only reference files that came with it. A vm.conf pointing `disk` or `kernel` at some other
+        // host path would make the guest write to / read an arbitrary host file.
+        for (label, p) in [("disk", &cfg.disk), ("cdrom", &cfg.cdrom), ("kernel", &cfg.kernel), ("initrd", &cfg.initrd), ("dtb", &cfg.dtb), ("firmware", &cfg.firmware)] {
+            if let Some(p) = p {
+                if !p.starts_with(&dest) && !(p.starts_with(store.images_dir())) {
+                    return Err(format!("refusing archive: its vm.conf points {} at the host path {} (not part of the archive)", label, p.display()));
+                }
+            }
+        }
+        if !keep_devices && (!cfg.extras.shares.is_empty() || !cfg.extras.usb_host.is_empty()) {
+            notes.push(format!("dropped {} shared folder(s) and {} USB passthrough device(s) from the archive (they expose host resources); re-add with `armbox devices`, or import with --keep-devices", cfg.extras.shares.len(), cfg.extras.usb_host.len()));
+            cfg.extras.shares.clear();
+            cfg.extras.usb_host.clear();
+        }
+        if manifest.contains("config-only 1") {
+            notes.push("config-only archive: the VM has no disk/kernel files until you provide them".into());
+        }
         if image_path.is_none() && cfg.image.to_string_lossy() == "@IMAGE@" {
             return Err("this export was made without its image: import the image first (`armbox import`) and edit vm.conf, or re-export with the image".into());
         }
@@ -666,6 +736,22 @@ pub fn import_vm(store: &Store, archive: &Path, new_name: Option<&str>) -> Resul
         fs::write(stage.join("vm.conf"), cfg.to_text()).map_err(|e| e.to_string())?;
         Ok((cfg, name))
     })();
+    // a truncated/corrupt gzip stream must fail the import even if the tar part looked complete
+    let res = match (res, gz_child) {
+        (Ok(r), Some(mut c)) => {
+            let _ = std::io::copy(&mut tr.into_inner(), &mut std::io::sink());
+            match c.wait() {
+                Ok(st) if st.success() => Ok(r),
+                _ => Err("the gzip stream is corrupt or truncated".to_string()),
+            }
+        }
+        (r, Some(mut c)) => {
+            let _ = c.kill();
+            let _ = c.wait();
+            r
+        }
+        (r, None) => r,
+    };
     match res {
         Ok((cfg, name)) => {
             let _ = fs::remove_file(stage.join(".image.partial"));
@@ -869,9 +955,10 @@ pub fn clone_cmd(a: &mut Vec<String>) -> Result<i32, String> {
 pub fn export_cmd(a: &mut Vec<String>) -> Result<i32, String> {
     let no_image = crate::cli::flag(a, "--no-image");
     let cfg_only = crate::cli::flag(a, "--config-only");
-    let [vm, out] = a.as_slice() else { return Err("usage: armbox export <vm> FILE [--no-image] [--config-only]".into()) };
-    let r = export_vm(&Store::open()?, vm, Path::new(out), !no_image, cfg_only)?;
-    println!("exported '{}' to {}: {} file(s), {} (uncompressed; image {})", vm, out, r.files, human(r.bytes), if r.image_included { "included" } else { "not included" });
+    let gzip = crate::cli::flag(a, "--gzip");
+    let [vm, out] = a.as_slice() else { return Err("usage: armbox export <vm> FILE [--no-image] [--config-only] [--gzip]".into()) };
+    let r = export_vm_opts(&Store::open()?, vm, Path::new(out), !no_image, cfg_only, gzip)?;
+    println!("exported '{}' to {}: {} file(s), {} ({}; image {})", vm, out, r.files, human(r.bytes), if gzip { "gzip" } else { "uncompressed" }, if r.image_included { "included" } else { "not included" });
     for n in r.notes {
         println!("  note: {}", n);
     }
@@ -880,8 +967,9 @@ pub fn export_cmd(a: &mut Vec<String>) -> Result<i32, String> {
 
 pub fn import_vm_cmd(a: &mut Vec<String>) -> Result<i32, String> {
     let name = crate::cli::take(a, "--name")?;
-    let [f] = a.as_slice() else { return Err("usage: armbox import-vm FILE [--name NEW]".into()) };
-    let r = import_vm(&Store::open()?, Path::new(f), name.as_deref())?;
+    let keep = crate::cli::flag(a, "--keep-devices");
+    let [f] = a.as_slice() else { return Err("usage: armbox import-vm FILE [--name NEW] [--keep-devices]".into()) };
+    let r = import_vm_opts(&Store::open()?, Path::new(f), name.as_deref(), keep)?;
     println!("imported VM '{}' (all checksums verified)", r.cfg.name);
     for n in r.notes {
         println!("  note: {}", n);
@@ -924,10 +1012,12 @@ pub fn resume_cmd(a: &mut Vec<String>) -> Result<i32, String> {
         Ok(ResumePlan::FromDisk(state)) => {
             let dir = store.vm_dir(&vm);
             let o = crate::vm::BootOpts { resume_from: Some(state), ..Default::default() };
-            consume_state(&dir);
-            // the state file was renamed; point QEMU at the consumed copy
-            let o = crate::vm::BootOpts { resume_from: Some(dir.join("suspend.state.used")), ..o };
+            // The state is single-use: once the VMM has actually been launched the disk diverges from it, so it is
+            // consumed when that VM exits. A start that fails before launching keeps it.
             let r = crate::vm::boot(&store, &vm, &o)?;
+            if r.launched {
+                consume_state(&dir);
+            }
             Ok(r.exit_code.unwrap_or(0))
         }
         Err(e) if discard => {
