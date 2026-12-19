@@ -9,6 +9,8 @@ jobs:
   apk:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -38,6 +40,15 @@ jobs:
         with:
           name: armbox-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
+
+      # Also keep the newest debug APK on a branch, so it can be fetched with plain git.
+      - name: Publish APK to branch apk-latest
+        run: |
+          mkdir /tmp/pub && cp android/app/build/outputs/apk/debug/app-debug.apk /tmp/pub/armbox-debug.apk
+          cd /tmp/pub && git init -q -b apk-latest
+          git -c user.name=ci -c user.email=ci@users.noreply.github.com add . 
+          git -c user.name=ci -c user.email=ci@users.noreply.github.com commit -q -m "debug apk for ${GITHUB_SHA}"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}" apk-latest
 
   desktop-tests:
     runs-on: ubuntu-latest
