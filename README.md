@@ -280,3 +280,8 @@ Changed:
 - **Android app:** diagnostics, "Full report", Share/Copy (see `android/README.md`).
 
 Still unsupported: dynamic runtime resolution change, virtiofs, live snapshots, GPU passthrough, KVM in Android apps, bundled QEMU. Still unvalidated: every real-guest behavior listed under 0.6.
+
+## ArmBox 0.6.3 — Android temp-dir fix (from a real-device report)
+
+The 0.6.2 "Full report" from a Sony H8416 (Android 10, SDM845) showed `version`, `hw`, `compat` working natively, but `validate` (13 checks) and `bench integ` failed with "Permission denied": Rust's temp dir on Android is `/data/local/tmp`, which apps cannot write. Fix: the app sets `TMPDIR` to its cache dir, and the binary falls back to `$ARMBOX_HOME/tmp` when on Android with no `TMPDIR`. Verified here only by simulating the environment on x86 (`ANDROID_ROOT` set, no `TMPDIR`); not yet re-run on the phone.
+Real-device facts from that report: no `/dev/kvm`, `/sys/fs/selinux/enforce` unreadable by apps (normal), no QEMU, so no guest can run there.

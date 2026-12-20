@@ -39,6 +39,8 @@ public class MainActivity extends Activity {
         Map<String, String> env = new HashMap<>();
         env.put("ARMBOX_HOME", home.getAbsolutePath());
         env.put("HOME", getFilesDir().getAbsolutePath());
+        // Apps cannot write to /data/local/tmp (the default temp dir on Android); use the app cache.
+        env.put("TMPDIR", getCacheDir().getAbsolutePath());
         client = new ArmBoxClient(bin.getAbsolutePath(), env, 300);
 
         LinearLayout root = new LinearLayout(this);
@@ -129,7 +131,7 @@ public class MainActivity extends Activity {
         sb.append("kernel: ").append(System.getProperty("os.version")).append('\n');
         File kvm = new File("/dev/kvm");
         sb.append("/dev/kvm: ").append(kvm.exists() ? "exists, readable=" + kvm.canRead() + " writable=" + kvm.canWrite() : "absent").append('\n');
-        sb.append("selinux enforce: ").append(readFirstLine("/sys/fs/selinux/enforce")).append(" (1=enforcing)\n");
+        sb.append("selinux enforce: ").append(readFirstLine("/sys/fs/selinux/enforce")).append(" (1=enforcing; unreadable is normal for apps)\n");
         sb.append("native lib dir: ").append(getApplicationInfo().nativeLibraryDir).append('\n');
         sb.append("note: apps cannot use KVM on stock Android; this APK has no QEMU, so no guest can be started here.\n");
         return sb.toString();
