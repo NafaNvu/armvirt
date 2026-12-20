@@ -63,6 +63,30 @@ RC=$?
 set -e
 [ "$RC" = 124 ] || fail "timeout rc $RC"
 
+step "boot straight from the rootfs file (imports once, then runs)"
+"$BIN" proot boot "$TAR" --name booted -- /bin/sh -c 'echo booted-ok; uname -m' | tee boot.txt
+grep -q booted-ok boot.txt || fail "boot"
+"$BIN" proot boot "$TAR" --name booted -- /bin/true 2>&1 | tee boot2.txt
+grep -q "already imported" boot2.txt || fail "boot reuse"
+
+step "interactive shell over pipes (pseudo-terminal)"
+set +e
+printf 'tty\necho sum=$((20+22))\nstty size\nexit 4\n' | "$BIN" proot shell br --size 90x30 > shell.txt 2>&1
+RC=$?
+set -e
+cat shell.txt
+[ "$RC" = 4 ] || fail "shell exit code $RC"
+grep -q "sum=42" shell.txt || fail "shell command output"
+grep -q "/dev/pts" shell.txt || fail "no tty inside the guest"
+grep -q "30 90" shell.txt || fail "window size"
+
+step "config and export/import roundtrip"
+"$BIN" proot config br env=ARMBOX_X=hello shell=/bin/sh
+[ "$("$BIN" proot run br -- /bin/sh -c 'echo $ARMBOX_X')" = hello ] || fail "config env"
+"$BIN" proot export br out.tar.gz --gzip
+"$BIN" proot import br2 out.tar.gz
+[ "$("$BIN" proot run br2 -- /bin/uname -m)" = "$WANT" ] || fail "re-imported export"
+
 step "re-import with --force and remove"
 "$BIN" proot import br "$TAR" --force
 "$BIN" proot rm br
