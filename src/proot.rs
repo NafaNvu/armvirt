@@ -999,6 +999,12 @@ impl<W: Write> TarOut<W> {
     }
     fn walk(&mut self, base: &Path, rel: &str) -> Result<(), String> {
         let dir = if rel.is_empty() { base.to_path_buf() } else { base.join(rel) };
+        if let Ok(m) = fs::metadata(&dir) {
+            if m.permissions().mode() & 0o500 != 0o500 {
+                // proot -q leaves a mode-000 mount point (/host-rootfs): we own it, so make it listable
+                let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(m.permissions().mode() | 0o700));
+            }
+        }
         let mut es: Vec<_> = fs::read_dir(&dir).map_err(|e| format!("{}: {}", dir.display(), e))?.flatten().collect();
         es.sort_by_key(|e| e.file_name());
         for e in es {

@@ -458,7 +458,10 @@ fn export_roundtrip_with_long_names_and_gzip() {
     // an unreadable file inside the rootfs (mode 000) must not break the export
     let hidden = rootfs_dir(&store, "a").join("root/etc/ld.so.preload");
     fs::write(&hidden, "").unwrap();
-    fs::set_permissions(&hidden, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+    let hdir = rootfs_dir(&store, "a").join("root/host-rootfs");
+    fs::create_dir_all(&hdir).unwrap();
+    fs::set_permissions(&hdir, fs::Permissions::from_mode(0o000)).unwrap();
     let out = root.join("out.tar");
     let (files, _) = export_rootfs(&store, "a", &out, false).unwrap();
     assert!(files >= 5);
