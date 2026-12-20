@@ -99,6 +99,13 @@ fn import_preserves_links_modes_and_detects_arch() {
     assert_eq!(list_rootfs(&store), vec!["br".to_string()]);
     assert!(import_rootfs(&store, "br", &tar, false).unwrap_err().contains("already exists"));
     import_rootfs(&store, "br", &tar, true).unwrap();
+    // a guest can leave read-only directories behind: removal and --force replacement must still work
+    let ro = rootfs_dir(&store, "br").join("root/etc");
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o500)).unwrap();
+    fs::create_dir_all(ro.join("sub")).ok();
+    import_rootfs(&store, "br", &tar, true).unwrap();
+    let ro = rootfs_dir(&store, "br").join("root/usr/lib");
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o500)).unwrap();
     remove_rootfs(&store, "br").unwrap();
     assert!(list_rootfs(&store).is_empty());
     // resolve_in_root follows absolute symlinks inside the rootfs, never the host

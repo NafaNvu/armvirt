@@ -390,6 +390,24 @@ pub fn detect_arch(root: &Path) -> Option<&'static str> {
 }
 
 // ------------------------------------------------------------------------------------------- store
+/// Guests may leave read-only directories behind (through proot's fake root); make them removable first.
+fn make_writable(p: &Path) {
+    if let Ok(m) = fs::symlink_metadata(p) {
+        if m.is_dir() {
+            let _ = fs::set_permissions(p, fs::Permissions::from_mode(m.permissions().mode() | 0o700));
+            if let Ok(rd) = fs::read_dir(p) {
+                for e in rd.flatten() {
+                    make_writable(&e.path());
+                }
+            }
+        }
+    }
+}
+fn rm_rf(p: &Path) -> Result<(), String> {
+    make_writable(p);
+    fs::remove_dir_all(p).map_err(|e| format!("cannot remove {}: {}", p.display(), e))
+}
+
 #[derive(Debug)]
 pub struct ImportReport {
     pub name: String,
@@ -414,7 +432,7 @@ pub fn import_rootfs(store: &Store, name: &str, archive: &Path, force: bool) -> 
     }
     fs::create_dir_all(rootfs_base(store)).map_err(|e| e.to_string())?;
     let stage = rootfs_base(store).join(format!(".stage-{}-{}", std::process::id(), name));
-    let _ = fs::remove_dir_all(&stage);
+    let _ = rm_rf(&stage);
     fs::create_dir_all(root_of(&stage)).map_err(|e| e.to_string())?;
     let res = (|| {
         let mut src = open_archive(archive)?;
@@ -433,7 +451,7 @@ pub fn import_rootfs(store: &Store, name: &str, archive: &Path, force: bool) -> 
     let rep = match res {
         Ok(r) => r,
         Err(e) => {
-            let _ = fs::remove_dir_all(&stage);
+            let _ = rm_rf(&stage);
             return Err(e);
         }
     };
@@ -457,11 +475,11 @@ pub fn import_rootfs(store: &Store, name: &str, archive: &Path, force: bool) -> 
         rep.bytes
     );
     if let Err(e) = fs::write(stage.join("meta"), meta) {
-        let _ = fs::remove_dir_all(&stage);
+        let _ = rm_rf(&stage);
         return Err(e.to_string());
     }
     if dir.exists() {
-        fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
+        rm_rf(&dir)?;
     }
     fs::rename(&stage, &dir).map_err(|e| e.to_string())?;
     Ok(ImportReport { name: name.into(), arch, extract: rep, notes })
@@ -475,7 +493,7 @@ pub fn remove_rootfs(store: &Store, name: &str) -> Result<(), String> {
     if !d.join("root").is_dir() {
         return Err(format!("no rootfs named '{}'", name));
     }
-    fs::remove_dir_all(&d).map_err(|e| e.to_string())
+    rm_rf(&d)
 }
 
 fn require_rootfs(store: &Store, name: &str) -> Result<PathBuf, String> {

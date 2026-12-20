@@ -62,12 +62,23 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: buildroot-rootfs
-      - name: Tools (real proot)
+      - name: Tools (distro proot)
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq proot
-          proot --version | head -2
-          uname -m
+          proot --version 2>&1 | head -2 || true
+          uname -a
       - run: cargo build --release
-      - name: End-to-end (AArch64 Buildroot via proot, native)
+      - name: End-to-end with the distro proot (informational: it may crash on new kernels)
+        continue-on-error: true
+        run: ./ci/proot-e2e.sh "$PWD/target/release/armbox" "$PWD/rootfs.tar" aarch64
+      - name: Build proot 5.4.0 from source
+        run: |
+          sudo apt-get install -y -qq libtalloc-dev libarchive-dev pkg-config make gcc
+          git clone --depth 1 --branch v5.4.0 https://github.com/proot-me/proot /tmp/proot-src
+          make -C /tmp/proot-src/src CFLAGS="-O2 -Wno-error" proot 2>&1 | tail -5
+          /tmp/proot-src/src/proot --version 2>&1 | head -2 || true
+      - name: End-to-end with proot built from source (AArch64 Buildroot, native)
+        env:
+          ARMBOX_PROOT: /tmp/proot-src/src/proot
         run: ./ci/proot-e2e.sh "$PWD/target/release/armbox" "$PWD/rootfs.tar" aarch64
