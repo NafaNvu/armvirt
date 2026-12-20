@@ -1015,6 +1015,10 @@ impl<W: Write> TarOut<W> {
                 self.walk(base, &r)?;
             } else if ft.is_file() {
                 self.entry(&r, m.len(), b'0', m.permissions().mode() & 0o777, mt, "")?;
+                if m.permissions().mode() & 0o400 == 0 {
+                    // e.g. etc/ld.so.preload created with mode 000 under qemu-user: we own it, so make it readable
+                    let _ = fs::set_permissions(e.path(), fs::Permissions::from_mode(m.permissions().mode() | 0o400));
+                }
                 let mut f = fs::File::open(e.path()).map_err(|e| format!("{}: {}", e, r))?;
                 let mut left = m.len();
                 let mut buf = vec![0u8; 256 * 1024];
