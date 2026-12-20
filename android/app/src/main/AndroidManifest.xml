@@ -4,7 +4,8 @@
         android:label="ArmBox"
         android:allowBackup="false"
         android:extractNativeLibs="true"
-        android:theme="@android:style/Theme.Material.Light">
+        android:icon="@drawable/ic_launcher"
+        android:theme="@style/AppTheme">
         <activity
             android:name=".MainActivity"
             android:exported="true">

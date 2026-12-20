@@ -5,6 +5,8 @@ import android.os.Bundle;
 import android.text.method.ScrollingMovementMethod;
 import android.view.KeyEvent;
 import android.view.inputmethod.EditorInfo;
+import android.graphics.drawable.GradientDrawable;
+import android.view.Gravity;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -37,15 +39,25 @@ public class TerminalActivity extends Activity {
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         String name = getIntent().getStringExtra("rootfs");
-        setTitle("proot: " + name);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(0xFF0B1220);
+        float d = getResources().getDisplayMetrics().density;
+        TextView title = new TextView(this);
+        title.setText("proot  \u2022  " + name);
+        title.setTextColor(0xFFE8ECF6);
+        title.setTextSize(16);
+        title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        title.setPadding((int) (16 * d), (int) (14 * d), (int) (16 * d), (int) (10 * d));
+        root.addView(title);
 
         screen = new TextView(this);
         screen.setTypeface(android.graphics.Typeface.MONOSPACE);
         screen.setTextSize(12);
         screen.setTextIsSelectable(true);
-        screen.setBackgroundColor(0xFF101010);
+        screen.setBackgroundColor(0xFF0F1626);
+        screen.setPadding(24, 16, 24, 16);
         screen.setTextColor(0xFFE0E0E0);
         scroll = new ScrollView(this);
         scroll.addView(screen);
@@ -58,6 +70,15 @@ public class TerminalActivity extends Activity {
             Button btn = new Button(this);
             btn.setText(key[0]);
             btn.setAllCaps(false);
+            btn.setTextColor(0xFFE8ECF6);
+            btn.setTextSize(12);
+            btn.setMinWidth(0);
+            btn.setMinimumWidth(0);
+            GradientDrawable kb = new GradientDrawable();
+            kb.setColor(0xFF141C2F);
+            kb.setStroke((int) d, 0xFF26324D);
+            kb.setCornerRadius(10 * d);
+            btn.setBackground(kb);
             btn.setOnClickListener(v -> send(key[1]));
             keys.addView(btn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         }
@@ -67,6 +88,8 @@ public class TerminalActivity extends Activity {
         input.setSingleLine(true);
         input.setTypeface(android.graphics.Typeface.MONOSPACE);
         input.setHint("command, then Enter");
+        input.setTextColor(0xFFE8ECF6);
+        input.setHintTextColor(0xFF6B7794);
         input.setImeOptions(EditorInfo.IME_ACTION_SEND);
         input.setOnEditorActionListener((v, actionId, ev) -> {
             if (actionId == EditorInfo.IME_ACTION_SEND || (ev != null && ev.getKeyCode() == KeyEvent.KEYCODE_ENTER)) {
