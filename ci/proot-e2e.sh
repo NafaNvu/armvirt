@@ -17,7 +17,17 @@ step "import"
 "$BIN" proot list | grep -q "^br" || fail "list"
 
 step "check (built-in self test)"
-"$BIN" proot check br || fail "check"
+if ! "$BIN" proot check br; then
+  echo "--- diagnostics"
+  proot --version 2>&1 | head -3 || true
+  uname -a; cat /proc/sys/kernel/yama/ptrace_scope 2>&1 || true
+  R="$ARMBOX_HOME/rootfs/br/root"
+  for v in "" "PROOT_NO_SECCOMP=1" "PROOT_VERBOSE=2"; do
+    echo "--- proot with [$v]"
+    env $v proot -r "$R" -0 -b /dev -b /proc -b /sys /bin/uname -m 2>&1 | tail -15; echo "rc=$?"
+  done
+  fail "check"
+fi
 
 step "uname -m reports the guest architecture"
 M=$("$BIN" proot run br -- /bin/uname -m)

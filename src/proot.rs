@@ -539,6 +539,9 @@ pub fn plan_run(store: &Store, name: &str, o: &RunOpts) -> Result<Plan, String> 
             match find_qemu_user(g) {
                 Some(q) => {
                     notes.push(format!("guest is {} but the host is {}: using {} (user-mode emulation, slow)", g, host, q.display()));
+                    if !q.to_string_lossy().ends_with("-static") {
+                        notes.push("this qemu-user is not a '-static' build: proot usually needs a statically linked qemu (install qemu-user-static), otherwise the guest may fail to start".into());
+                    }
                     qemu = Some(q.to_string_lossy().into_owned());
                 }
                 None => return Err(format!("the rootfs is {} but this host is {}: install qemu-user (e.g. qemu-user-static) or pass --qemu PATH", g, host)),
@@ -668,10 +671,22 @@ pub fn exec_plan(p: &Plan, capture: bool, timeout: Option<u64>) -> Result<Outcom
 pub fn check(store: &Store, name: &str, o: &RunOpts) -> Result<(bool, String), String> {
     let mut o = o.clone();
     o.cmd = vec!["/bin/sh".into(), "-c".into(), "echo armbox-proot-ok; uname -m; id -u; echo hello > /tmp/armbox-w 2>/dev/null && cat /tmp/armbox-w".into()];
-    let plan = plan_run(store, name, &o)?;
-    let out = exec_plan(&plan, true, Some(o.timeout_s.unwrap_or(120)))?;
-    let lines: Vec<&str> = out.stdout.lines().collect();
+    let mut plan = plan_run(store, name, &o)?;
+    let mut out = exec_plan(&plan, true, Some(o.timeout_s.unwrap_or(120)))?;
     let mut rep = String::new();
+    if out.code != 0 && !o.no_seccomp {
+        // some proot builds / kernels crash with the seccomp fast path: retry without it and say so
+        let mut o2 = o.clone();
+        o2.no_seccomp = true;
+        let plan2 = plan_run(store, name, &o2)?;
+        let out2 = exec_plan(&plan2, true, Some(o.timeout_s.unwrap_or(120)))?;
+        if out2.code == 0 {
+            rep.push_str(&format!("note: the first attempt failed (exit {}: {}); it works with --no-seccomp (slower), use that flag\n", out.code, out.stderr.trim()));
+            plan = plan2;
+            out = out2;
+        }
+    }
+    let lines: Vec<&str> = out.stdout.lines().collect();
     for n in &plan.notes {
         rep.push_str(&format!("note: {}\n", n));
     }
