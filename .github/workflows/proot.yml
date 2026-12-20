@@ -69,7 +69,7 @@ jobs:
           proot --version 2>&1 | head -2 || true
           uname -a
       - run: cargo build --release
-      - name: End-to-end with the distro proot (informational: it may crash on new kernels)
+      - name: End-to-end with the distro proot (informational, it may crash on new kernels)
         continue-on-error: true
         run: ./ci/proot-e2e.sh "$PWD/target/release/armbox" "$PWD/rootfs.tar" aarch64
       - name: Build proot 5.4.0 from source
