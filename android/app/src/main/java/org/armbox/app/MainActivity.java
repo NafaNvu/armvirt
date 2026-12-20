@@ -239,6 +239,20 @@ public class MainActivity extends Activity {
                     sb.append("failed to run: ").append(e).append('\n');
                 }
             }
+            // proot self test for every imported rootfs: this is the result that matters on the phone
+            try {
+                ArmBoxClient.Result l = client.run(new String[] {"proot", "list"});
+                for (String line : l.stdout.split("\n")) {
+                    if (line.trim().isEmpty()) continue;
+                    String nm = line.split("\t")[0];
+                    sb.append("\n== armbox proot check ").append(nm).append(" ==\n");
+                    ArmBoxClient.Result r = client.run(new String[] {"proot", "check", nm});
+                    sb.append("exit ").append(r.exitCode).append('\n').append(r.stdout);
+                    if (!r.stderr.isEmpty()) sb.append("[stderr]\n").append(r.stderr);
+                }
+            } catch (Exception e) {
+                sb.append("\nproot check failed to run: ").append(e).append('\n');
+            }
             final String shown = sb.toString();
             runOnUiThread(() -> out.setText(shown));
         }).start();
