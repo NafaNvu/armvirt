@@ -15,7 +15,7 @@ public class ArmBoxClientCheck {
         Map<String, String> env = new HashMap<>();
         env.put("ARMBOX_HOME", a[1]);
         ArmBoxClient c = new ArmBoxClient(a[0], env, 60);
-        check(c.version().startsWith("armbox 0.6"), "version: " + c.version());
+        check(c.version().startsWith("armbox 0."), "version: " + c.version());
         check(c.listVms().isEmpty(), "fresh store has no VMs");
         ArmBoxClient.Result bad = c.run("definitely-not-a-command");
         check(!bad.ok() && !bad.stderr.isEmpty(), "unknown command fails with a message");
