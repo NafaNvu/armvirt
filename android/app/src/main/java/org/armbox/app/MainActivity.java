@@ -53,6 +53,7 @@ public class MainActivity extends Activity {
             {"Hardware (hw)", "hw"},
             {"Validate", "validate"},
             {"Compat", "compat"},
+            {"Modes (native/proot/qemu/pi)", "modes"},
             {"List VMs", "list"},
             {"Bench integ (8 MiB)", "bench integ --mb 8"},
         };
@@ -141,7 +142,7 @@ public class MainActivity extends Activity {
         out.setText("building report (takes a few seconds) ...");
         new Thread(() -> {
             StringBuilder sb = new StringBuilder("ArmBox full report\n").append(diagnostics());
-            String[][] steps = {{"version"}, {"hw"}, {"validate"}, {"compat"}, {"bench", "integ", "--mb", "8"}};
+            String[][] steps = {{"version"}, {"hw"}, {"validate"}, {"compat"}, {"modes"}, {"bench", "integ", "--mb", "8"}};
             for (String[] st : steps) {
                 sb.append("\n== armbox ").append(String.join(" ", st)).append(" ==\n");
                 try {

@@ -7,7 +7,7 @@ use crate::util::human;
 use crate::vm::{self, BootOpts, CreateOpts};
 use std::path::PathBuf;
 
-const USAGE: &str = "ArmBox 0.6 - lightweight ARM Linux (AArch64, ARMv7/armhf, ARMv6, Raspberry Pi) guest manager
+const USAGE: &str = "ArmBox 0.7 - lightweight ARM Linux (AArch64, ARMv7/armhf, ARMv6, Raspberry Pi) guest manager
 
 USAGE: armbox <command> [options]
 
@@ -53,6 +53,8 @@ USAGE: armbox <command> [options]
                             [--agent on|off] [--clipboard on|off] [--usb on|off] [--add-usb-host VID:PID] [--audio MODE|off]
                             [--serial2 unix|tcp:PORT|off] [--display WxH|off] [--net user|none|bridge=BR|tap=IF] [--mac MAC|auto|off]
                             show/change guest-integration devices of a stopped VM (qemu backend, 'virt' machine for most)
+  proot import|list|info|rm|run|check|which   run an ARM rootfs's userland without root through proot (not bundled; see docs)
+  modes                     which of native / proot / qemu / pi can work on this machine
   guest <vm> ping|info|exec -- CMD|push HOST GUEST [--verify]|pull GUEST HOST   guest-agent client (needs agent on + qemu-guest-agent in the guest)
   snapshot <vm> create|list|restore|delete [NAME]   file-level snapshots of a STOPPED VM (sparse-aware)
   clone <vm> <new> [--ssh-port N]                   independent copy of a stopped VM
@@ -241,6 +243,8 @@ fn dispatch(cmd: &str, mut a: Vec<String>) -> Result<i32, String> {
         "resume" => crate::vmops::resume_cmd(&mut a),
         "devices" => crate::integ::devices_cmd(&mut a),
         "guest" => crate::qga::guest_cmd(&mut a),
+        "proot" => crate::proot::proot_cmd(&mut a),
+        "modes" => crate::proot::modes_cmd(),
         "bench" if a.first().map(|x| x == "exec").unwrap_or(false) => {
             a.remove(0);
             crate::tune::bench_exec_cmd(&mut a)

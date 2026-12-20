@@ -159,7 +159,7 @@ fn cli_commands_run() {
         (vec!["monitor", "--once"], "mem "),
         (vec!["storage", "/tmp"], "filesystem"),
         (vec!["bench", "io", "--path", root.join("b").to_str().unwrap(), "--mb", "2"], "sequential write"),
-        (vec!["version"], "0.6"),
+        (vec!["version"], "0.7"),
     ] {
         let (ok, out) = cli(&root, &args);
         assert!(ok && out.contains(needle), "armbox {:?}: {}", args, out);

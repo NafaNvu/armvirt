@@ -1,0 +1,71 @@
+name: proot-buildroot
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  buildroot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache the built rootfs
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: rootfs.tar
+          key: buildroot-rootfs-2024.02.9-${{ hashFiles('ci/buildroot_defconfig') }}
+      - name: Build Buildroot AArch64 rootfs
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cpio unzip rsync bc file wget libncurses-dev
+          git clone --depth 1 --branch 2024.02.9 https://github.com/buildroot/buildroot /tmp/buildroot
+          cd /tmp/buildroot
+          make BR2_DEFCONFIG="$GITHUB_WORKSPACE/ci/buildroot_defconfig" defconfig
+          make -j"$(nproc)" 2>&1 | tail -n 40
+          cp output/images/rootfs.tar "$GITHUB_WORKSPACE/rootfs.tar"
+      - run: ls -l rootfs.tar && tar -tf rootfs.tar | head -30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: buildroot-rootfs
+          path: rootfs.tar
+
+  e2e-x86-qemu-user:
+    needs: buildroot
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          name: buildroot-rootfs
+      - name: Tools (real proot + qemu-user for the AArch64 guest on an x86 host)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq proot qemu-user-static
+          proot --version | head -2
+      - run: cargo build --release
+      - name: End-to-end (AArch64 Buildroot via proot + qemu-user)
+        run: ./ci/proot-e2e.sh "$PWD/target/release/armbox" "$PWD/rootfs.tar" aarch64
+
+  e2e-arm64-native:
+    needs: buildroot
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          name: buildroot-rootfs
+      - name: Tools (real proot)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq proot
+          proot --version | head -2
+          uname -m
+      - run: cargo build --release
+      - name: End-to-end (AArch64 Buildroot via proot, native)
+        run: ./ci/proot-e2e.sh "$PWD/target/release/armbox" "$PWD/rootfs.tar" aarch64

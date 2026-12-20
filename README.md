@@ -285,3 +285,13 @@ Still unsupported: dynamic runtime resolution change, virtiofs, live snapshots, 
 
 The 0.6.2 "Full report" from a Sony H8416 (Android 10, SDM845) showed `version`, `hw`, `compat` working natively, but `validate` (13 checks) and `bench integ` failed with "Permission denied": Rust's temp dir on Android is `/data/local/tmp`, which apps cannot write. Fix: the app sets `TMPDIR` to its cache dir, and the binary falls back to `$ARMBOX_HOME/tmp` when on Android with no `TMPDIR`. Verified here only by simulating the environment on x86 (`ANDROID_ROOT` set, no `TMPDIR`); not yet re-run on the phone.
 Real-device facts from that report: no `/dev/kvm`, `/sys/fs/selinux/enforce` unreadable by apps (normal), no QEMU, so no guest can run there.
+
+## ArmBox 0.7 — proot backend (userland of an ARM rootfs, no root)
+
+`armbox proot import NAME rootfs.tar[.gz|.xz|.zst|.bz2]`, `proot list|info|rm`, `proot run NAME [--bind H:G] [--cwd D] [--qemu P] [--timeout S] [-- CMD...]`, `proot check NAME` (self test), `proot which`, and `armbox modes` (which of native / proot / qemu / pi can work here).
+
+- Runs the **userland** of a rootfs (Buildroot, Debian, Alpine...) on the host kernel through the external `proot`. No guest kernel, no systemd as PID 1, no devices. For a full OS use the qemu mode.
+- Foreign architecture (e.g. AArch64 rootfs on x86): uses qemu-user (`-q`) if installed, otherwise refuses with a clear message.
+- **Tested here (x86, fake proot):** safe tar extraction (symlinks, hard links, long GNU/pax names, no `..`, never writes through symlinks, strips setuid, skips device nodes, gz/xz, corrupt/truncated/fuzzed archives), architecture detection from ELF, command-line construction, exit codes/timeouts/clean environment, CLI.
+- **Tested in CI with real proot (see `.github/workflows/proot.yml`, `ci/proot-e2e.sh`):** a Buildroot 2024.02.9 AArch64 (musl) rootfs, on an x86 runner through qemu-user and on a native ARM64 runner. See the CI result before trusting this.
+- **Not tested / not done:** proot is **not bundled** in the Android APK (apps need it as a native library plus its loader; Android 10+ also blocks executing files from app data), so on a phone you need a proot binary yourself. Termux/Android behavior, seccomp quirks (`--no-seccomp`), `--link2symlink` on Android: unvalidated. The `pi` mode is only reported by `armbox modes`; there is no dedicated Pi backend yet, and `native` has no dedicated run command beyond `armbox run <elf>`.

@@ -1,0 +1,6 @@
+# Minimal AArch64 Buildroot root filesystem used to test ArmBox's proot backend (userland only, no kernel).
+BR2_aarch64=y
+BR2_TOOLCHAIN_BUILDROOT_MUSL=y
+BR2_TARGET_GENERIC_HOSTNAME="armbox-br"
+BR2_TARGET_GENERIC_ISSUE="ArmBox Buildroot test rootfs"
+BR2_TARGET_ROOTFS_TAR=y

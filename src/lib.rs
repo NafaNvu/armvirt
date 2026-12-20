@@ -18,6 +18,7 @@ pub mod hw;
 pub mod hwdb;
 pub mod inflate;
 pub mod plan;
+pub mod proot;
 pub mod image;
 pub mod log;
 pub mod monitor;

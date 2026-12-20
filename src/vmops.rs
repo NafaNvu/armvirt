@@ -353,11 +353,11 @@ pub struct TarReader<R: Read> {
     r: R,
 }
 
-fn field_str(b: &[u8]) -> String {
+pub(crate) fn field_str(b: &[u8]) -> String {
     String::from_utf8_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]).into_owned()
 }
 
-fn parse_oct(b: &[u8]) -> Result<u64, String> {
+pub(crate) fn parse_oct(b: &[u8]) -> Result<u64, String> {
     if b[0] & 0x80 != 0 {
         let mut v = (b[0] & 0x7f) as u64;
         for &x in &b[1..] {
