@@ -424,7 +424,7 @@ pub fn list_rootfs(store: &Store) -> Vec<String> {
 
 pub fn import_rootfs(store: &Store, name: &str, archive: &Path, force: bool) -> Result<ImportReport, String> {
     if !valid_name(name) {
-        return Err(format!("invalid name '{}' (letters, digits, '-', '_', '.')", name));
+        return Err(format!("invalid name '{}' (letters, digits, '-', '_')", name));
     }
     let dir = rootfs_dir(store, name);
     if dir.exists() && !force {
@@ -435,6 +435,9 @@ pub fn import_rootfs(store: &Store, name: &str, archive: &Path, force: bool) -> 
     let _ = rm_rf(&stage);
     fs::create_dir_all(root_of(&stage)).map_err(|e| e.to_string())?;
     let res = (|| {
+        if archive.is_dir() {
+            return copy_tree_into(archive, &root_of(&stage));
+        }
         let mut src = open_archive(archive)?;
         let rep = extract_tar(&mut src, &root_of(&stage));
         if let Source::Piped(mut d) = src {
@@ -455,18 +458,24 @@ pub fn import_rootfs(store: &Store, name: &str, archive: &Path, force: bool) -> 
             return Err(e);
         }
     };
-    let arch = detect_arch(&root_of(&stage));
     let mut notes = vec![];
+    if let Some(top) = strip_single_top(&root_of(&stage)) {
+        notes.push(format!("the archive had a single top-level directory '{}': its contents are now the rootfs", top));
+    }
+    let arch = detect_arch(&root_of(&stage));
     if arch.is_none() {
         notes.push("could not identify the architecture (no ELF found at /bin/sh, /bin/busybox, ...): is this a root filesystem?".into());
     }
     if rep.skipped_special > 0 {
         notes.push(format!("skipped {} device node(s)/FIFO(s): proot uses the host /dev", rep.skipped_special));
     }
+    let (ssize, smtime) = source_stamp(archive);
     let meta = format!(
-        "name={}\nsource={}\narch={}\nfiles={}\ndirs={}\nsymlinks={}\nhardlinks={}\nbytes={}\n",
+        "name={}\nsource={}\nsource_size={}\nsource_mtime={}\narch={}\nfiles={}\ndirs={}\nsymlinks={}\nhardlinks={}\nbytes={}\n",
         name,
         archive.display(),
+        ssize,
+        smtime,
         arch.unwrap_or("unknown"),
         rep.files,
         rep.dirs,
@@ -507,6 +516,175 @@ fn require_rootfs(store: &Store, name: &str) -> Result<PathBuf, String> {
     Ok(d)
 }
 
+
+fn source_stamp(p: &Path) -> (u64, u64) {
+    fs::metadata(p).map(|m| (m.len(), m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0))).unwrap_or((0, 0))
+}
+
+/// Distro tarballs often wrap everything in one directory (`debian-bookworm-arm64/...`): move its contents up.
+fn strip_single_top(root: &Path) -> Option<String> {
+    if ["bin", "usr", "etc", "sbin", "lib"].iter().any(|d| fs::symlink_metadata(root.join(d)).is_ok()) {
+        return None;
+    }
+    let mut it = fs::read_dir(root).ok()?.flatten();
+    let only = it.next()?;
+    if it.next().is_some() || !fs::symlink_metadata(only.path()).ok()?.is_dir() {
+        return None;
+    }
+    let top = only.file_name().to_string_lossy().into_owned();
+    if !["bin", "usr", "etc", "sbin", "lib"].iter().any(|d| fs::symlink_metadata(only.path().join(d)).is_ok()) {
+        return None;
+    }
+    let tmp = root.join(".armbox-top");
+    fs::rename(only.path(), &tmp).ok()?;
+    for e in fs::read_dir(&tmp).ok()?.flatten() {
+        fs::rename(e.path(), root.join(e.file_name())).ok()?;
+    }
+    fs::remove_dir(&tmp).ok()?;
+    Some(top)
+}
+
+/// Copies a rootfs directory (symlinks are copied as symlinks, never followed; special files are skipped).
+fn copy_tree_into(src: &Path, dest: &Path) -> Result<ExtractReport, String> {
+    let mut rep = ExtractReport::default();
+    let canon_dest = fs::canonicalize(dest).map_err(|e| e.to_string())?;
+    if canon_dest.starts_with(fs::canonicalize(src).map_err(|e| e.to_string())?) {
+        return Err("the destination is inside the source directory".into());
+    }
+    fn walk(src: &Path, dest: &Path, rep: &mut ExtractReport) -> Result<(), String> {
+        let mut entries: Vec<_> = fs::read_dir(src).map_err(|e| format!("{}: {}", src.display(), e))?.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let (p, d) = (e.path(), dest.join(e.file_name()));
+            let m = fs::symlink_metadata(&p).map_err(|e| e.to_string())?;
+            let ft = m.file_type();
+            if ft.is_symlink() {
+                std::os::unix::fs::symlink(fs::read_link(&p).map_err(|e| e.to_string())?, &d).map_err(|e| format!("{}: {}", d.display(), e))?;
+                rep.symlinks += 1;
+            } else if ft.is_dir() {
+                fs::create_dir(&d).map_err(|e| format!("{}: {}", d.display(), e))?;
+                walk(&p, &d, rep)?;
+                let _ = fs::set_permissions(&d, fs::Permissions::from_mode((m.permissions().mode() & 0o777) | 0o700));
+                rep.dirs += 1;
+            } else if ft.is_file() {
+                fs::copy(&p, &d).map_err(|e| format!("{}: {}", d.display(), e))?;
+                let _ = fs::set_permissions(&d, fs::Permissions::from_mode((m.permissions().mode() & 0o777) | 0o600));
+                rep.files += 1;
+                rep.bytes += m.len();
+            } else {
+                rep.skipped_special += 1;
+            }
+        }
+        Ok(())
+    }
+    walk(src, dest, &mut rep)?;
+    Ok(rep)
+}
+
+// ------------------------------------------------------------------------------------------- per-rootfs config
+/// Defaults stored with a rootfs (`armbox proot config NAME ...`); command-line options add to / override them.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Conf {
+    pub binds: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub shell: Option<String>,
+    pub cwd: Option<String>,
+    pub dns: Option<bool>,
+    pub no_seccomp: Option<bool>,
+    pub link2symlink: Option<bool>,
+}
+
+pub fn load_conf(dir: &Path) -> Conf {
+    let mut c = Conf::default();
+    for l in fs::read_to_string(dir.join("conf")).unwrap_or_default().lines() {
+        let Some((k, v)) = l.split_once('=') else { continue };
+        let b = || Some(v == "1");
+        match k {
+            "bind" => c.binds.push(v.into()),
+            "env" => {
+                if let Some((a, b)) = v.split_once('=') {
+                    c.env.push((a.into(), b.into()));
+                }
+            }
+            "shell" => c.shell = Some(v.into()),
+            "cwd" => c.cwd = Some(v.into()),
+            "dns" => c.dns = b(),
+            "no-seccomp" => c.no_seccomp = b(),
+            "link2symlink" => c.link2symlink = b(),
+            _ => {}
+        }
+    }
+    c
+}
+
+pub fn conf_text(c: &Conf) -> String {
+    let mut s = String::new();
+    for b in &c.binds {
+        s.push_str(&format!("bind={}\n", b));
+    }
+    for (k, v) in &c.env {
+        s.push_str(&format!("env={}={}\n", k, v));
+    }
+    if let Some(v) = &c.shell {
+        s.push_str(&format!("shell={}\n", v));
+    }
+    if let Some(v) = &c.cwd {
+        s.push_str(&format!("cwd={}\n", v));
+    }
+    for (k, v) in [("dns", c.dns), ("no-seccomp", c.no_seccomp), ("link2symlink", c.link2symlink)] {
+        if let Some(v) = v {
+            s.push_str(&format!("{}={}\n", k, if v { 1 } else { 0 }));
+        }
+    }
+    s
+}
+
+pub fn save_conf(dir: &Path, c: &Conf) -> Result<(), String> {
+    fs::write(dir.join("conf"), conf_text(c)).map_err(|e| e.to_string())
+}
+
+/// Applies `key=value` updates: bind=H:G / unbind=H:G, env=K=V / unenv=K, shell=, cwd=, dns=0|1, no-seccomp=0|1,
+/// link2symlink=0|1, and `reset` (drop everything). Unknown keys are errors.
+pub fn update_conf(c: &mut Conf, updates: &[String]) -> Result<(), String> {
+    let flag = |v: &str| match v {
+        "1" | "on" | "yes" | "true" => Ok(true),
+        "0" | "off" | "no" | "false" => Ok(false),
+        _ => Err(format!("'{}' is not on/off", v)),
+    };
+    for u in updates {
+        if u == "reset" {
+            *c = Conf::default();
+            continue;
+        }
+        let (k, v) = u.split_once('=').ok_or_else(|| format!("'{}': expected key=value", u))?;
+        match k {
+            "bind" => {
+                let g = v.split_once(':').map(|x| x.1).unwrap_or(v);
+                if !g.starts_with('/') {
+                    return Err(format!("bind target '{}' must be absolute", g));
+                }
+                if !c.binds.iter().any(|b| b == v) {
+                    c.binds.push(v.into());
+                }
+            }
+            "unbind" => c.binds.retain(|b| b != v),
+            "env" => {
+                let (a, b) = v.split_once('=').ok_or("env needs env=K=V")?;
+                c.env.retain(|e| e.0 != a);
+                c.env.push((a.into(), b.into()));
+            }
+            "unenv" => c.env.retain(|e| e.0 != v),
+            "shell" => c.shell = if v.is_empty() { None } else { Some(v.into()) },
+            "cwd" => c.cwd = if v.is_empty() { None } else { Some(v.into()) },
+            "dns" => c.dns = Some(flag(v)?),
+            "no-seccomp" => c.no_seccomp = Some(flag(v)?),
+            "link2symlink" => c.link2symlink = Some(flag(v)?),
+            _ => return Err(format!("unknown setting '{}' (bind, unbind, env, unenv, shell, cwd, dns, no-seccomp, link2symlink, reset)", k)),
+        }
+    }
+    Ok(())
+}
+
 // ------------------------------------------------------------------------------------------- running
 #[derive(Debug, Default, Clone)]
 pub struct RunOpts {
@@ -543,9 +721,11 @@ impl Plan {
 pub fn plan_run(store: &Store, name: &str, o: &RunOpts) -> Result<Plan, String> {
     let dir = require_rootfs(store, name)?;
     let root = root_of(&dir);
+    let conf = load_conf(&dir);
+    let android = std::env::var_os("ANDROID_ROOT").is_some();
     let proot = match &o.proot {
         Some(p) => p.clone(),
-        None => find_proot().ok_or("proot was not found: install it (e.g. `apt install proot`, Termux `pkg install proot`) or set ARMBOX_PROOT=/path/to/proot. ArmBox does not bundle proot")?,
+        None => find_proot().ok_or("proot was not found: install it (e.g. `apt install proot`, Termux `pkg install proot`) or set ARMBOX_PROOT=/path/to/proot. ArmBox only ships proot inside the Android APK")?,
     };
     let mut notes = vec![];
     let guest = detect_arch(&root);
@@ -578,9 +758,13 @@ pub fn plan_run(store: &Store, name: &str, o: &RunOpts) -> Result<Plan, String> 
             args.push(b.into());
         }
     }
-    for b in &o.binds {
+    for (from_conf, b) in conf.binds.iter().map(|b| (true, b)).chain(o.binds.iter().map(|b| (false, b))) {
         let (h, g) = b.split_once(':').unwrap_or((b.as_str(), b.as_str()));
         if !Path::new(h).exists() {
+            if from_conf {
+                notes.push(format!("saved bind '{}' skipped: the host path does not exist", h));
+                continue;
+            }
             return Err(format!("bind source '{}' does not exist", h));
         }
         if !g.starts_with('/') {
@@ -590,8 +774,8 @@ pub fn plan_run(store: &Store, name: &str, o: &RunOpts) -> Result<Plan, String> 
         args.push(format!("{}:{}", h, g));
     }
     args.push("-w".into());
-    args.push(o.cwd.clone().unwrap_or_else(|| "/".into()));
-    if o.link2symlink.unwrap_or_else(|| std::env::var_os("ANDROID_ROOT").is_some()) {
+    args.push(o.cwd.clone().or(conf.cwd.clone()).unwrap_or_else(|| "/".into()));
+    if o.link2symlink.or(conf.link2symlink).unwrap_or(android) {
         args.push("--link2symlink".into());
     }
     if proot_supports(&proot, "--kill-on-exit") {
@@ -602,7 +786,8 @@ pub fn plan_run(store: &Store, name: &str, o: &RunOpts) -> Result<Plan, String> 
         args.push(q.clone());
     }
     if o.cmd.is_empty() {
-        args.push("/bin/sh".into());
+        let sh = conf.shell.clone().unwrap_or_else(|| default_shell(&root));
+        args.push(sh);
     } else {
         args.extend(o.cmd.iter().cloned());
     }
@@ -610,7 +795,7 @@ pub fn plan_run(store: &Store, name: &str, o: &RunOpts) -> Result<Plan, String> 
         ("PATH".into(), "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()),
         ("HOME".into(), "/root".into()),
         ("USER".into(), "root".into()),
-        ("TERM".into(), std::env::var("TERM").unwrap_or_else(|_| "xterm".into())),
+        ("TERM".into(), std::env::var("TERM").ok().filter(|t| !t.is_empty() && t != "dumb").unwrap_or_else(|| "xterm".into())),
         ("LANG".into(), "C".into()),
         ("PROOT_TMP_DIR".into(), std::env::temp_dir().to_string_lossy().into_owned()),
     ];
@@ -619,11 +804,20 @@ pub fn plan_run(store: &Store, name: &str, o: &RunOpts) -> Result<Plan, String> 
             env.push((k.into(), v));
         }
     }
-    if o.no_seccomp {
+    // proot shipped inside the Android APK: its loader and 32-bit loader sit next to it
+    if let Some(d) = proot.parent() {
+        for (k, f) in [("PROOT_LOADER", "libproot-loader.so"), ("PROOT_LOADER_32", "libproot-loader32.so")] {
+            if d.join(f).is_file() && !env.iter().any(|e| e.0 == k) {
+                env.push((k.into(), d.join(f).to_string_lossy().into_owned()));
+            }
+        }
+    }
+    if o.no_seccomp || conf.no_seccomp == Some(true) {
         env.push(("PROOT_NO_SECCOMP".into(), "1".into()));
     }
+    env.extend(conf.env.iter().cloned());
     env.extend(o.env.iter().cloned());
-    if o.dns {
+    if o.dns || conf.dns.unwrap_or(android) {
         if let Some(etc) = resolve_in_root(&root, "/etc").filter(|p| p.is_dir()) {
             let rc = etc.join("resolv.conf");
             if fs::metadata(&rc).map(|m| m.len() == 0).unwrap_or(true) && !fs::symlink_metadata(&rc).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
@@ -633,6 +827,16 @@ pub fn plan_run(store: &Store, name: &str, o: &RunOpts) -> Result<Plan, String> 
         }
     }
     Ok(Plan { program: proot, args, env, notes })
+}
+
+/// bash if the rootfs has it, else ash/sh.
+fn default_shell(root: &Path) -> String {
+    for sh in ["/bin/bash", "/usr/bin/bash", "/bin/ash", "/bin/sh"] {
+        if resolve_in_root(root, sh).map(|p| p.is_file()).unwrap_or(false) {
+            return sh.into();
+        }
+    }
+    "/bin/sh".into()
 }
 
 pub struct Outcome {
@@ -702,6 +906,12 @@ pub fn check(store: &Store, name: &str, o: &RunOpts) -> Result<(bool, String), S
             rep.push_str(&format!("note: the first attempt failed (exit {}: {}); it works with --no-seccomp (slower), use that flag\n", out.code, out.stderr.trim()));
             plan = plan2;
             out = out2;
+            let dir = rootfs_dir(store, name);
+            let mut c = load_conf(&dir);
+            c.no_seccomp = Some(true);
+            if save_conf(&dir, &c).is_ok() {
+                rep.push_str("note: saved no-seccomp=1 for this rootfs (armbox proot config NAME no-seccomp=0 undoes it)\n");
+            }
         }
     }
     let lines: Vec<&str> = out.stdout.lines().collect();
@@ -722,6 +932,190 @@ pub fn check(store: &Store, name: &str, o: &RunOpts) -> Result<(bool, String), S
         rep.push_str(&format!("[stderr]\n{}\n", out.stderr.trim_end()));
     }
     Ok((ok, rep))
+}
+
+
+// ------------------------------------------------------------------------------------------- export
+fn octal(v: u64, width: usize) -> Vec<u8> {
+    format!("{:0w$o}\0", v, w = width - 1).into_bytes()
+}
+
+struct TarOut<W: Write> {
+    w: W,
+    files: usize,
+    bytes: u64,
+}
+
+impl<W: Write> TarOut<W> {
+    #[allow(clippy::too_many_arguments)]
+    fn block(&mut self, name: &str, size: u64, ty: u8, mode: u32, mtime: u64, link: &str, prefix: &str) -> Result<(), String> {
+        let mut h = [0u8; 512];
+        let put = |h: &mut [u8; 512], at: usize, v: &[u8]| h[at..at + v.len()].copy_from_slice(v);
+        put(&mut h, 0, &name.as_bytes()[..name.len().min(100)]);
+        put(&mut h, 100, &octal(mode as u64 & 0o7777, 8));
+        put(&mut h, 108, &octal(0, 8));
+        put(&mut h, 116, &octal(0, 8));
+        put(&mut h, 124, &octal(size, 12));
+        put(&mut h, 136, &octal(mtime, 12));
+        h[148..156].fill(b' ');
+        h[156] = ty;
+        put(&mut h, 157, &link.as_bytes()[..link.len().min(100)]);
+        put(&mut h, 257, b"ustar\0");
+        put(&mut h, 263, b"00");
+        put(&mut h, 345, &prefix.as_bytes()[..prefix.len().min(155)]);
+        let sum: u64 = h.iter().map(|&b| b as u64).sum();
+        put(&mut h, 148, format!("{:06o}\0 ", sum).as_bytes());
+        self.w.write_all(&h).map_err(|e| e.to_string())
+    }
+    fn data(&mut self, d: &[u8]) -> Result<(), String> {
+        self.w.write_all(d).map_err(|e| e.to_string())?;
+        let r = d.len() % 512;
+        if r != 0 {
+            self.w.write_all(&vec![0u8; 512 - r]).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+    fn entry(&mut self, name: &str, size: u64, ty: u8, mode: u32, mtime: u64, link: &str) -> Result<(), String> {
+        if link.len() > 100 {
+            self.block("././@LongLink", link.len() as u64 + 1, b'K', 0o644, 0, "", "")?;
+            self.data(&[link.as_bytes(), b"\0"].concat())?;
+        }
+        let mut prefix = String::new();
+        let mut short = name.to_string();
+        if name.len() > 100 {
+            let cut = name.char_indices().filter(|&(i, c)| c == '/' && i <= 155 && name.len() - i - 1 <= 100 && name.len() - i - 1 > 0).map(|x| x.0).next();
+            match cut {
+                Some(i) => {
+                    prefix = name[..i].to_string();
+                    short = name[i + 1..].to_string();
+                }
+                None => {
+                    self.block("././@LongLink", name.len() as u64 + 1, b'L', 0o644, 0, "", "")?;
+                    self.data(&[name.as_bytes(), b"\0"].concat())?;
+                }
+            }
+        }
+        self.block(&short, size, ty, mode, mtime, link, &prefix)
+    }
+    fn walk(&mut self, base: &Path, rel: &str) -> Result<(), String> {
+        let dir = if rel.is_empty() { base.to_path_buf() } else { base.join(rel) };
+        let mut es: Vec<_> = fs::read_dir(&dir).map_err(|e| format!("{}: {}", dir.display(), e))?.flatten().collect();
+        es.sort_by_key(|e| e.file_name());
+        for e in es {
+            let n = e.file_name().to_string_lossy().into_owned();
+            let r = if rel.is_empty() { n.clone() } else { format!("{}/{}", rel, n) };
+            let m = fs::symlink_metadata(e.path()).map_err(|e| e.to_string())?;
+            let mt = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+            let ft = m.file_type();
+            if ft.is_symlink() {
+                let t = fs::read_link(e.path()).map_err(|e| e.to_string())?.to_string_lossy().into_owned();
+                self.entry(&r, 0, b'2', 0o777, mt, &t)?;
+            } else if ft.is_dir() {
+                self.entry(&format!("{}/", r), 0, b'5', m.permissions().mode() & 0o777, mt, "")?;
+                self.walk(base, &r)?;
+            } else if ft.is_file() {
+                self.entry(&r, m.len(), b'0', m.permissions().mode() & 0o777, mt, "")?;
+                let mut f = fs::File::open(e.path()).map_err(|e| format!("{}: {}", e, r))?;
+                let mut left = m.len();
+                let mut buf = vec![0u8; 256 * 1024];
+                while left > 0 {
+                    let want = left.min(buf.len() as u64) as usize;
+                    let n = f.read(&mut buf[..want]).map_err(|e| e.to_string())?;
+                    if n == 0 {
+                        return Err(format!("{} shrank while being archived", r));
+                    }
+                    self.w.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                    left -= n as u64;
+                }
+                let pad = (m.len() % 512) as usize;
+                if pad != 0 {
+                    self.w.write_all(&vec![0u8; 512 - pad]).map_err(|e| e.to_string())?;
+                }
+                self.files += 1;
+                self.bytes += m.len();
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Writes the rootfs as a tar (optionally through the system `gzip`). Hard links become copies; device nodes are not
+/// stored (proot never had any). The archive can be imported again with `proot import`.
+pub fn export_rootfs(store: &Store, name: &str, out: &Path, gzip: bool) -> Result<(usize, u64), String> {
+    let dir = require_rootfs(store, name)?;
+    let tmp = out.with_extension("armbox-part");
+    let f = fs::File::create(&tmp).map_err(|e| format!("{}: {}", out.display(), e))?;
+    let mut child: Option<Child> = None;
+    let sink: Box<dyn Write> = if gzip {
+        let gz = find_in_path("gzip").ok_or("gzip was not found in PATH: export without --gzip or install gzip")?;
+        let mut c = Command::new(gz).arg("-c").stdin(Stdio::piped()).stdout(f).stderr(Stdio::null()).spawn().map_err(|e| format!("cannot start gzip: {}", e))?;
+        let si = c.stdin.take().ok_or("gzip stdin unavailable")?;
+        child = Some(c);
+        Box::new(si)
+    } else {
+        Box::new(std::io::BufWriter::new(f))
+    };
+    let mut t = TarOut { w: sink, files: 0, bytes: 0 };
+    let res = t.walk(&root_of(&dir), "").and_then(|_| t.w.write_all(&[0u8; 1024]).and_then(|_| t.w.flush()).map_err(|e| e.to_string()));
+    let (files, bytes) = (t.files, t.bytes);
+    drop(t); // closes gzip's stdin
+    let st = child.map(|mut c| c.wait());
+    let res = res.and_then(|_| match st {
+        Some(Ok(s)) if !s.success() => Err("gzip failed".to_string()),
+        Some(Err(e)) => Err(e.to_string()),
+        _ => Ok(()),
+    });
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    fs::rename(&tmp, out).map_err(|e| e.to_string())?;
+    Ok((files, bytes))
+}
+
+fn dir_size(p: &Path) -> u64 {
+    let Ok(m) = fs::symlink_metadata(p) else { return 0 };
+    if m.is_dir() {
+        fs::read_dir(p).map(|d| d.flatten().map(|e| dir_size(&e.path())).sum()).unwrap_or(0)
+    } else {
+        m.len()
+    }
+}
+
+/// Name for `proot boot FILE`: the file name without archive extensions, made valid.
+pub fn name_from_path(p: &Path) -> String {
+    let mut n = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "rootfs".into());
+    for ext in [".gz", ".xz", ".zst", ".bz2", ".tgz", ".tar", ".txz", ".rootfs"] {
+        if let Some(x) = n.strip_suffix(ext) {
+            if !x.is_empty() {
+                n = x.to_string();
+            }
+        }
+    }
+    let n: String = n.chars().map(|c| if c.is_ascii_alphanumeric() || "-_".contains(c) { c } else { '-' }).collect();
+    let n = n.trim_matches('-').to_string();
+    if n.is_empty() || !valid_name(&n) {
+        "rootfs".into()
+    } else {
+        n
+    }
+}
+
+/// Imports `file` under `name` unless the same file (path, size, mtime) is already imported there.
+pub fn ensure_imported(store: &Store, name: &str, file: &Path) -> Result<(bool, Option<ImportReport>), String> {
+    let dir = rootfs_dir(store, name);
+    if dir.join("root").is_dir() {
+        let meta = fs::read_to_string(dir.join("meta")).unwrap_or_default();
+        let get = |k: &str| meta.lines().find_map(|l| l.strip_prefix(&format!("{}=", k))).map(String::from);
+        let (sz, mt) = source_stamp(file);
+        let abs = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+        if !file.is_dir() && get("source").map(|s| Path::new(&s) == file || Path::new(&s) == abs).unwrap_or(false) && get("source_size") == Some(sz.to_string()) && get("source_mtime") == Some(mt.to_string()) {
+            return Ok((false, None));
+        }
+        return Err(format!("a rootfs named '{}' already exists and was imported from something else: use --name, or `proot import {} {} --force`", name, name, file.display()));
+    }
+    let abs = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    Ok((true, Some(import_rootfs(store, name, &abs, false)?)))
 }
 
 // ------------------------------------------------------------------------------------------- modes
@@ -755,7 +1149,11 @@ pub fn modes_report() -> String {
 }
 
 // ------------------------------------------------------------------------------------------- CLI
-const USAGE: &str = "usage: armbox proot <import NAME ARCHIVE [--force] | list | info NAME | rm NAME | run NAME [options] [-- CMD...] | check NAME | which>
+const USAGE: &str = "usage: armbox proot <import NAME ARCHIVE|DIR [--force] | boot FILE [--name N] [run options] [-- CMD] | shell NAME [--size CxR] [run options]
+                    | list | info NAME | rm NAME | export NAME OUT [--gzip] | config NAME [key=value...] | run NAME [options] [-- CMD...] | check NAME | which>
+  boot: imports FILE (a rootfs tar/tar.gz/... or a directory) once, then opens a shell in it - like a Termux proot-distro login.
+  shell: like run, but also works when stdin is not a terminal (pipes, the Android app) by allocating a pseudo-terminal.
+  config keys: bind=H:G unbind=H:G env=K=V unenv=K shell=/bin/bash cwd=/root dns=1 no-seccomp=1 link2symlink=1 reset
   run options: --bind HOST[:GUEST] (repeatable)  --cwd DIR  --qemu PATH  --no-seccomp  --link2symlink
                --no-root  --dns  --env K=V  --timeout SEC  --proot PATH  --dry-run
   ARCHIVE: tar, tar.gz, tar.xz, tar.zst or tar.bz2 of a root filesystem (e.g. Buildroot rootfs.tar)";
@@ -823,7 +1221,66 @@ pub fn proot_cmd(a: &mut Vec<String>) -> Result<i32, String> {
             let d = require_rootfs(&Store::open()?, n)?;
             print!("{}", fs::read_to_string(d.join("meta")).unwrap_or_default());
             println!("path={}", root_of(&d).display());
+            println!("disk_bytes={}", dir_size(&root_of(&d)));
+            let c = conf_text(&load_conf(&d));
+            if !c.is_empty() {
+                println!("--- config\n{}", c.trim_end());
+            }
             Ok(0)
+        }
+        "config" => {
+            let n = a.first().cloned().ok_or(USAGE)?;
+            let d = require_rootfs(&Store::open()?, &n)?;
+            let mut c = load_conf(&d);
+            if a.len() > 1 {
+                update_conf(&mut c, &a[1..])?;
+                save_conf(&d, &c)?;
+            }
+            print!("{}", conf_text(&c));
+            Ok(0)
+        }
+        "export" => {
+            let gz = flag(a, "--gzip");
+            let [n, out] = a.as_slice() else { return Err(USAGE.into()) };
+            let (files, bytes) = export_rootfs(&Store::open()?, n, Path::new(out), gz)?;
+            println!("exported '{}': {} files, {} MiB -> {}", n, files, bytes / (1 << 20), out);
+            Ok(0)
+        }
+        "boot" => {
+            let mut cmd = vec![];
+            if let Some(i) = a.iter().position(|x| x == "--") {
+                cmd = a.split_off(i);
+                cmd.remove(0);
+            }
+            let name = take(a, "--name")?;
+            let size = take(a, "--size")?;
+            let (mut o, dry) = opts_from(a)?;
+            o.cmd = cmd;
+            let [f] = a.as_slice() else { return Err(USAGE.into()) };
+            let store = Store::open()?;
+            let nm = name.unwrap_or_else(|| name_from_path(Path::new(f)));
+            let (fresh, rep) = ensure_imported(&store, &nm, Path::new(f))?;
+            if let Some(r) = rep {
+                eprintln!("imported '{}' ({} files, architecture {})", nm, r.extract.files, r.arch.unwrap_or("unknown"));
+                for n in r.notes {
+                    eprintln!("  note: {}", n);
+                }
+            } else if !fresh {
+                eprintln!("using the already imported rootfs '{}'", nm);
+            }
+            run_interactive(&store, &nm, &o, dry, size)
+        }
+        "shell" => {
+            let mut cmd = vec![];
+            if let Some(i) = a.iter().position(|x| x == "--") {
+                cmd = a.split_off(i);
+                cmd.remove(0);
+            }
+            let size = take(a, "--size")?;
+            let (mut o, dry) = opts_from(a)?;
+            o.cmd = cmd;
+            let [n] = a.as_slice() else { return Err(USAGE.into()) };
+            run_interactive(&Store::open()?, n, &o, dry, size)
         }
         "rm" => {
             let [n] = a.as_slice() else { return Err(USAGE.into()) };
@@ -855,10 +1312,44 @@ pub fn proot_cmd(a: &mut Vec<String>) -> Result<i32, String> {
                 println!("{}", plan.command_line());
                 return Ok(0);
             }
-            Ok(exec_plan(&plan, false, o.timeout_s)?.code)
+            let code = exec_plan(&plan, false, o.timeout_s)?.code;
+            hint_for(code);
+            Ok(code)
         }
         _ => Err(USAGE.into()),
     }
+}
+
+fn hint_for(code: i32) {
+    if code == 255 || code == 128 + 11 || code == 128 + 4 {
+        eprintln!("hint: proot itself failed or crashed (exit {}): try --no-seccomp, run `armbox proot check NAME`, or use another proot build", code);
+    }
+}
+
+/// A shell (or CMD) in the rootfs. On a real terminal proot gets it directly; otherwise through a pseudo-terminal.
+fn run_interactive(store: &Store, name: &str, o: &RunOpts, dry: bool, size: Option<String>) -> Result<i32, String> {
+    let plan = plan_run(store, name, o)?;
+    for note in &plan.notes {
+        eprintln!("note: {}", note);
+    }
+    if dry {
+        println!("{}", plan.command_line());
+        return Ok(0);
+    }
+    let code = if crate::pty::stdin_is_tty() {
+        exec_plan(&plan, false, o.timeout_s)?.code
+    } else {
+        let (c, r) = match size.as_deref().and_then(|s| s.split_once('x')) {
+            Some((c, r)) => (c.parse().map_err(|_| "--size must be COLSxROWS")?, r.parse().map_err(|_| "--size must be COLSxROWS")?),
+            None => (80u16, 24u16),
+        };
+        let mut env = plan.env.clone();
+        env.push(("COLUMNS".into(), c.to_string()));
+        env.push(("LINES".into(), r.to_string()));
+        crate::pty::run_pty(&plan.program, &plan.args, &env, c, r)?
+    };
+    hint_for(code);
+    Ok(code)
 }
 
 pub fn modes_cmd() -> Result<i32, String> {

@@ -1,8 +1,0 @@
-cargo:rustc-check-cfg=cfg(armbox_c)
-cargo:rerun-if-changed=c/armbox_hw.c
-cargo:rerun-if-changed=build.rs
-cargo:rerun-if-env-changed=ARMBOX_NO_C
-cargo:rerun-if-env-changed=CC
-cargo:rustc-link-search=native=/home/claude/armvirt/target/debug/build/armbox-aaefa6abac978029/out
-cargo:rustc-link-lib=static=armbox_hw
-cargo:rustc-cfg=armbox_c

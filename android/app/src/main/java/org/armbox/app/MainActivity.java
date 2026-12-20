@@ -4,7 +4,11 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.app.AlertDialog;
 import android.content.Intent;
+import android.database.Cursor;
+import android.net.Uri;
+import android.provider.OpenableColumns;
 import android.os.Build;
 import android.os.Bundle;
 import android.widget.Button;
@@ -13,7 +17,10 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.FileReader;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.HashMap;
 import java.util.Map;
 import org.armbox.ArmBoxClient;
@@ -66,6 +73,21 @@ public class MainActivity extends Activity {
             });
             root.addView(btn);
         }
+        Button imp = new Button(this);
+        imp.setText("Import rootfs file (tar, tar.gz, tar.xz)");
+        imp.setAllCaps(false);
+        imp.setOnClickListener(v -> {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("*/*");
+            startActivityForResult(i, 77);
+        });
+        root.addView(imp);
+        Button term = new Button(this);
+        term.setText("Terminal (proot shell)");
+        term.setAllCaps(false);
+        term.setOnClickListener(v -> chooseRootfs());
+        root.addView(term);
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         Button share = new Button(this);
@@ -111,6 +133,70 @@ public class MainActivity extends Activity {
             }
             final String shown = text;
             runOnUiThread(() -> out.setText(shown));
+        }).start();
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req != 77 || res != RESULT_OK || data == null || data.getData() == null) return;
+        final Uri uri = data.getData();
+        String display = "rootfs";
+        try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (i >= 0) display = c.getString(i);
+            }
+        } catch (Exception ignored) {
+        }
+        final String shown = display;
+        out.setText("copying " + display + " into the app (large files take a while) ...");
+        new Thread(() -> {
+            File tmp = new File(getCacheDir(), shown.replaceAll("[^A-Za-z0-9._-]", "_"));
+            String result;
+            try {
+                try (InputStream in = getContentResolver().openInputStream(uri); OutputStream o = new FileOutputStream(tmp)) {
+                    byte[] buf = new byte[1 << 16];
+                    int n;
+                    while ((n = in.read(buf)) > 0) o.write(buf, 0, n);
+                }
+                // `boot` would also open a shell; `import` just stores it, named after the file
+                String name = shown.replaceAll("(\\.(tar|tgz|gz|xz|zst|bz2|rootfs))+$", "").replaceAll("[^A-Za-z0-9_-]", "-");
+                if (name.isEmpty()) name = "rootfs";
+                ArmBoxClient.Result r = client.run(new String[] {"proot", "import", name, tmp.getAbsolutePath(), "--force"});
+                result = "exit " + r.exitCode + "\n" + r.stdout + (r.stderr.isEmpty() ? "" : "\n[stderr]\n" + r.stderr);
+            } catch (Exception e) {
+                result = "import failed: " + e;
+            } finally {
+                tmp.delete();
+            }
+            final String text = result;
+            runOnUiThread(() -> out.setText(text));
+        }).start();
+    }
+
+    private void chooseRootfs() {
+        new Thread(() -> {
+            try {
+                ArmBoxClient.Result r = client.run(new String[] {"proot", "list"});
+                final java.util.List<String> names = new java.util.ArrayList<>();
+                for (String line : r.stdout.split("\n")) {
+                    if (!line.trim().isEmpty()) names.add(line.split("\t")[0]);
+                }
+                runOnUiThread(() -> {
+                    if (names.isEmpty()) {
+                        out.setText("No rootfs imported yet: use \"Import rootfs file\" first.");
+                        return;
+                    }
+                    new AlertDialog.Builder(this).setTitle("Open which rootfs?").setItems(names.toArray(new String[0]), (d, which) -> {
+                        Intent i = new Intent(this, TerminalActivity.class);
+                        i.putExtra("rootfs", names.get(which));
+                        startActivity(i);
+                    }).show();
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> out.setText("failed: " + e));
+            }
         }).start();
     }
 

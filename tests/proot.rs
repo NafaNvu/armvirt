@@ -291,7 +291,7 @@ fn missing_proot_and_foreign_arch_are_reported_not_hidden() {
     std::env::set_var("PATH", &empty);
     std::env::remove_var("ARMBOX_PROOT");
     let e = plan_run(&store, "g", &RunOpts::default()).unwrap_err();
-    assert!(e.contains("proot was not found") && e.contains("not bundle"), "{}", e);
+    assert!(e.contains("proot was not found") && e.contains("APK"), "{}", e);
     std::env::set_var("ARMBOX_PROOT", root.join("missing"));
     assert!(find_proot().is_none(), "ARMBOX_PROOT pointing nowhere must not fall back silently");
     std::env::remove_var("ARMBOX_PROOT");
@@ -374,5 +374,145 @@ fn cli_import_list_info_run_rm_and_modes() {
     assert_eq!(run(&["proot", "rm", "demo"]).0, 0);
     assert_eq!(run(&["proot", "run", "demo"]).0, 1);
     assert_eq!(run(&["proot"]).0, 1);
+    let _ = fs::remove_dir_all(root);
+}
+
+// ------------------------------------------------------------------ 0.7.1
+
+#[test]
+fn config_is_saved_applied_and_validated() {
+    let _g = lock();
+    let (root, store, tar) = setup("conf", if std::env::consts::ARCH == "aarch64" { 0xB7 } else { 0x3E });
+    import_rootfs(&store, "g", &tar, false).unwrap();
+    let dir = rootfs_dir(&store, "g");
+    let share = root.join("share");
+    fs::create_dir_all(&share).unwrap();
+    let mut c = load_conf(&dir);
+    update_conf(&mut c, &[format!("bind={}:/mnt/s", share.display()), "bind=/definitely/missing:/mnt/m".into(), "env=FOO=bar".into(), "shell=/bin/ash".into(), "cwd=/root".into(), "no-seccomp=1".into(), "dns=0".into()]).unwrap();
+    save_conf(&dir, &c).unwrap();
+    assert_eq!(load_conf(&dir), c);
+    let fp = fake_proot(&root);
+    let p = plan_run(&store, "g", &RunOpts { proot: Some(fp.clone()), ..Default::default() }).unwrap();
+    let line = p.command_line();
+    assert!(line.contains(&format!("-b {}:/mnt/s", share.display())) && line.contains("-w /root") && line.ends_with("/bin/ash"), "{}", line);
+    assert!(!line.contains("/mnt/m") && p.notes.iter().any(|n| n.contains("skipped")), "missing saved binds are skipped with a note");
+    assert!(p.env.iter().any(|(k, v)| k == "FOO" && v == "bar") && p.env.iter().any(|(k, _)| k == "PROOT_NO_SECCOMP"));
+    update_conf(&mut c, &["unbind=/definitely/missing:/mnt/m".into(), "unenv=FOO".into(), "shell=".into()]).unwrap();
+    assert!(c.binds.len() == 1 && c.env.is_empty() && c.shell.is_none());
+    assert!(update_conf(&mut c, &["bogus=1".into()]).is_err() && update_conf(&mut c, &["dns=maybe".into()]).is_err() && update_conf(&mut c, &["bind=/x:rel".into()]).is_err());
+    update_conf(&mut c, &["reset".into()]).unwrap();
+    assert_eq!(c, Conf::default());
+    save_conf(&dir, &c).unwrap();
+    // default shell prefers bash when the rootfs has it
+    fs::write(dir.join("root/bin/bash"), elf(0xB7)).unwrap();
+    let p = plan_run(&store, "g", &RunOpts { proot: Some(fp), ..Default::default() }).unwrap();
+    assert!(p.command_line().ends_with("/bin/bash"));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn wrapped_archives_directories_and_boot_naming() {
+    let _g = lock();
+    let root = tmp("wrap");
+    let store = Store::at(root.join("store")).unwrap();
+    let tree = root.join("wrapped/debian-arm64");
+    make_tree(&tree, 0xB7);
+    let tar = root.join("deb.tar");
+    tar_of(&root.join("wrapped"), &tar, &[]);
+    let r = import_rootfs(&store, "deb", &tar, false).unwrap();
+    assert_eq!(r.arch, Some("aarch64"), "single top directory is stripped");
+    assert!(r.notes.iter().any(|n| n.contains("debian-arm64")));
+    assert!(rootfs_dir(&store, "deb").join("root/bin/busybox").exists());
+    // plain directory import keeps symlinks and does not follow them
+    std::os::unix::fs::symlink("/etc", tree.join("etc-link")).unwrap();
+    let r = import_rootfs(&store, "fromdir", &tree, false).unwrap();
+    assert_eq!(r.arch, Some("aarch64"));
+    assert_eq!(fs::read_link(rootfs_dir(&store, "fromdir").join("root/etc-link")).unwrap(), Path::new("/etc"));
+    // boot naming and idempotent re-import
+    assert_eq!(name_from_path(Path::new("/x/Debian 12 (arm64).tar.gz")), "Debian-12--arm64");
+    assert_eq!(name_from_path(Path::new("/x/alpine-3.19.rootfs.tar.xz")), "alpine-3-19");
+    let (fresh, rep) = ensure_imported(&store, "b1", &tar).unwrap();
+    assert!(fresh && rep.is_some());
+    let (fresh, rep) = ensure_imported(&store, "b1", &tar).unwrap();
+    assert!(!fresh && rep.is_none(), "same file: reuse");
+    let other = root.join("other.tar");
+    fs::copy(&tar, &other).unwrap();
+    assert!(ensure_imported(&store, "b1", &other).unwrap_err().contains("already exists"));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn export_roundtrip_with_long_names_and_gzip() {
+    let _g = lock();
+    let root = tmp("export");
+    let store = Store::at(root.join("store")).unwrap();
+    let tree = root.join("tree");
+    make_tree(&tree, 0xB7);
+    let long_dir = format!("usr/share/{}", "d".repeat(95));
+    fs::create_dir_all(tree.join(&long_dir)).unwrap();
+    fs::write(tree.join(&long_dir).join("f".repeat(110)), "long!").unwrap();
+    std::os::unix::fs::symlink("t".repeat(160), tree.join("longlink")).unwrap();
+    let tar = root.join("in.tar");
+    tar_of(&tree, &tar, &[]);
+    import_rootfs(&store, "a", &tar, false).unwrap();
+    let out = root.join("out.tar");
+    let (files, _) = export_rootfs(&store, "a", &out, false).unwrap();
+    assert!(files >= 5);
+    // system tar can read it
+    let l = Command::new("tar").arg("-tf").arg(&out).output().unwrap();
+    assert!(l.status.success(), "{}", String::from_utf8_lossy(&l.stderr));
+    assert!(String::from_utf8_lossy(&l.stdout).contains(&"f".repeat(110)));
+    // and so can we, losslessly
+    let r = import_rootfs(&store, "b", &out, false).unwrap();
+    assert_eq!(r.arch, Some("aarch64"));
+    let rt = rootfs_dir(&store, "b").join("root");
+    assert_eq!(fs::read_to_string(rt.join(&long_dir).join("f".repeat(110))).unwrap(), "long!");
+    assert_eq!(fs::read_link(rt.join("longlink")).unwrap().to_string_lossy().len(), 160);
+    assert_eq!(fs::read_link(rt.join("bin/sh")).unwrap(), Path::new("busybox"));
+    if Command::new("gzip").arg("--version").output().is_ok() {
+        let gz = root.join("out.tar.gz");
+        export_rootfs(&store, "a", &gz, true).unwrap();
+        assert_eq!(&fs::read(&gz).unwrap()[..2], &[0x1f, 0x8b]);
+        assert!(import_rootfs(&store, "c", &gz, false).is_ok());
+    }
+    assert!(export_rootfs(&store, "nope", &root.join("x.tar"), false).is_err());
+    assert!(!root.join("x.armbox-part").exists());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn shell_over_pipes_uses_a_pseudo_terminal() {
+    let _g = lock();
+    let (root, _store, tar) = setup("pty", if std::env::consts::ARCH == "aarch64" { 0xB7 } else { 0x3E });
+    let home = root.join("home");
+    let fp = fake_proot(&root);
+    let bin = env!("CARGO_BIN_EXE_armbox");
+    let run = |args: &[&str], input: &str| {
+        use std::io::Write;
+        let mut c = Command::new(bin).args(args).env("ARMBOX_HOME", &home).env("ARMBOX_PROOT", &fp).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        c.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let o = c.wait_with_output().unwrap();
+        (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+    assert_eq!(run(&["proot", "import", "demo", tar.to_str().unwrap()], "").0, 0);
+    let (c, out, err) = run(&["proot", "shell", "demo", "--size", "100x30"], "tty\necho sum=$((20+22))\nstty size\nexit 3\n");
+    assert_eq!(c, 3, "{}{}", out, err);
+    assert!(out.contains("/dev/pts/") || out.contains("/dev/pty"), "stdin is a real tty inside: {}", out);
+    assert!(out.contains("sum=42"), "{}", out);
+    assert!(out.contains("30 100"), "window size applied: {}", out);
+    // boot: import + run in one go, second call reuses the import
+    let (c, out, err) = run(&["proot", "boot", tar.to_str().unwrap(), "--name", "booted", "--", "/bin/sh", "-c", "echo booted-ok"], "");
+    assert_eq!(c, 0, "{}{}", out, err);
+    assert!(out.contains("booted-ok") && err.contains("imported 'booted'"), "{}{}", out, err);
+    let (c, _, err) = run(&["proot", "boot", tar.to_str().unwrap(), "--name", "booted", "--", "/bin/true"], "");
+    assert_eq!(c, 0);
+    assert!(err.contains("already imported"), "{}", err);
+    let (_, out, _) = run(&["proot", "config", "booted", "env=A=1", "shell=/bin/ash"], "");
+    assert!(out.contains("env=A=1") && out.contains("shell=/bin/ash"));
+    let (c, out, _) = run(&["proot", "info", "booted"], "");
+    assert!(c == 0 && out.contains("disk_bytes=") && out.contains("--- config"), "{}", out);
+    let exp = root.join("e.tar");
+    assert_eq!(run(&["proot", "export", "booted", exp.to_str().unwrap()], "").0, 0);
+    assert!(exp.exists());
     let _ = fs::remove_dir_all(root);
 }
