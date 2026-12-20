@@ -64,6 +64,7 @@ fn fake_proot(dir: &Path) -> PathBuf {
     fs::write(
         &p,
         r#"#!/bin/sh
+if [ "$1" = "--help" ]; then echo "  --kill-on-exit  kill all tracees on exit"; exit 0; fi
 if [ -n "$FAKE_PROOT_LOG" ]; then echo "$@" > "$FAKE_PROOT_LOG"; env | grep '^PROOT_' >> "$FAKE_PROOT_LOG"; fi
 while [ $# -gt 0 ]; do
   case "$1" in

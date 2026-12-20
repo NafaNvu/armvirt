@@ -39,6 +39,11 @@ pub fn find_proot() -> Option<PathBuf> {
     ["libproot.so", "proot"].iter().map(|n| dir.join(n)).find(|p| p.is_file())
 }
 
+/// Whether this proot build advertises `opt` in its `--help` text (options differ a lot between versions).
+fn proot_supports(proot: &Path, opt: &str) -> bool {
+    Command::new(proot).arg("--help").env_clear().stdin(Stdio::null()).output().map(|o| String::from_utf8_lossy(&o.stdout).contains(opt) || String::from_utf8_lossy(&o.stderr).contains(opt)).unwrap_or(false)
+}
+
 fn host_arch() -> &'static str {
     std::env::consts::ARCH
 }
@@ -568,7 +573,9 @@ pub fn plan_run(store: &Store, name: &str, o: &RunOpts) -> Result<Plan, String> 
     if o.link2symlink.unwrap_or_else(|| std::env::var_os("ANDROID_ROOT").is_some()) {
         args.push("--link2symlink".into());
     }
-    args.push("--kill-on-exit".into());
+    if proot_supports(&proot, "--kill-on-exit") {
+        args.push("--kill-on-exit".into()); // older proot (e.g. Ubuntu's 5.1.x) does not know it
+    }
     if let Some(q) = &qemu {
         args.push("-q".into());
         args.push(q.clone());
