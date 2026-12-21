@@ -315,6 +315,8 @@ pub fn squashfs_build(root: &SqNode, comp: &str, bs: usize) -> Vec<u8> {
         ioff[id] = acc;
         acc += isize_of(it, id);
     }
+    // metadata blocks of big tables are stored raw (8 KiB + 2 header bytes each) so that block positions are known up front
+    let blk_pos = |off: usize| ((off / 8192) * (8192 + 2)) as u64;
     // directory table
     let mut dir_off = vec![0usize; items.len()];
     let mut dir_len = vec![0usize; items.len()];
@@ -324,14 +326,26 @@ pub fn squashfs_build(root: &SqNode, comp: &str, bs: usize) -> Vec<u8> {
         let mut names: Vec<&String> = ch.iter().map(|c| &c.0).collect();
         names.sort();
         dir_off[id] = dtab.len();
-        if !it.children.is_empty() {
-            let base_inum = items[it.children[0]].inum;
-            dtab.extend_from_slice(&((it.children.len() - 1) as u32).to_le_bytes());
-            dtab.extend_from_slice(&0u32.to_le_bytes());
+        // entries are grouped in headers: same inode metadata block, at most 256 entries
+        let mut groups: Vec<Vec<usize>> = vec![];
+        for (k, &c) in it.children.iter().enumerate() {
+            let same = groups.last().map(|g: &Vec<usize>| blk_pos(ioff[it.children[g[0]]]) == blk_pos(ioff[c]) && g.len() < 256).unwrap_or(false);
+            if same {
+                groups.last_mut().unwrap().push(k);
+            } else {
+                groups.push(vec![k]);
+            }
+        }
+        for g in groups {
+            let first = it.children[g[0]];
+            let base_inum = items[first].inum;
+            dtab.extend_from_slice(&((g.len() - 1) as u32).to_le_bytes());
+            dtab.extend_from_slice(&(blk_pos(ioff[first]) as u32).to_le_bytes());
             dtab.extend_from_slice(&base_inum.to_le_bytes());
-            for (k, &c) in it.children.iter().enumerate() {
+            for k in g {
+                let c = it.children[k];
                 let ty: u16 = match items[c].node { SqNode::Dir(_) => 1, SqNode::File(_) => 2, SqNode::Link(_) => 3 };
-                dtab.extend_from_slice(&(ioff[c] as u16).to_le_bytes());
+                dtab.extend_from_slice(&((ioff[c] % 8192) as u16).to_le_bytes());
                 dtab.extend_from_slice(&((items[c].inum as i64 - base_inum as i64) as i16).to_le_bytes());
                 dtab.extend_from_slice(&ty.to_le_bytes());
                 dtab.extend_from_slice(&((names[k].len() - 1) as u16).to_le_bytes());
@@ -351,10 +365,10 @@ pub fn squashfs_build(root: &SqNode, comp: &str, bs: usize) -> Vec<u8> {
         itab.extend_from_slice(&it.inum.to_le_bytes());
         match it.node {
             SqNode::Dir(_) => {
-                itab.extend_from_slice(&0u32.to_le_bytes());
+                itab.extend_from_slice(&(blk_pos(dir_off[id]) as u32).to_le_bytes());
                 itab.extend_from_slice(&2u32.to_le_bytes());
                 itab.extend_from_slice(&((dir_len[id] + 3) as u16).to_le_bytes());
-                itab.extend_from_slice(&(dir_off[id] as u16).to_le_bytes());
+                itab.extend_from_slice(&((dir_off[id] % 8192) as u16).to_le_bytes());
                 itab.extend_from_slice(&1u32.to_le_bytes());
             }
             SqNode::File(d) => {
@@ -374,8 +388,15 @@ pub fn squashfs_build(root: &SqNode, comp: &str, bs: usize) -> Vec<u8> {
             }
         }
     }
-    assert!(itab.len() < 8192 && dtab.len() < 8192);
     let meta = |d: &[u8]| -> Vec<u8> {
+        if d.len() >= 8192 {
+            let mut o = Vec::new();
+            for c in d.chunks(8192) {
+                o.extend_from_slice(&(c.len() as u16 | 0x8000).to_le_bytes());
+                o.extend_from_slice(c);
+            }
+            return o;
+        }
         let (enc, raw) = sq_encode(comp, d);
         let mut o = (enc.len() as u16 | if raw { 0x8000 } else { 0 }).to_le_bytes().to_vec();
         o.extend_from_slice(&enc);

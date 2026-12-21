@@ -89,8 +89,11 @@ impl<'a> Squash<'a> {
                 }
                 break; // end of table: callers check the length they need
             };
-            if skip > d.len() {
-                return None;
+            if skip >= d.len() {
+                // the requested offset lies beyond this block (an inode header ended near its end): continue in the next one
+                skip -= d.len();
+                at += used;
+                continue;
             }
             out.extend_from_slice(&d[skip..]);
             skip = 0;
@@ -109,8 +112,18 @@ impl<'a> Squash<'a> {
         let ty = le16(&h, 0);
         let body_off = off + 16;
         // read a generous fixed prefix; blocks lists are fetched separately
-        let p = self.read_meta(self.inode_table, blk, body_off, 64)?;
-        if p.len() < 48 {
+        let mut p = self.read_meta(self.inode_table, blk, body_off, 64)?;
+        let have = p.len();
+        p.resize(64, 0); // the last inode of the table can be shorter than the prefix we ask for
+        let need = match ty {
+            1 => 16,
+            8 => 24,
+            2 => 16,
+            9 => 40,
+            3 | 10 => 8,
+            _ => 0,
+        };
+        if have < need {
             return None;
         }
         match ty {

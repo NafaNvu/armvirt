@@ -747,3 +747,30 @@ impl Env {
         60
     }
 }
+
+/// Regression (found by CI with a real mksquashfs): an inode whose header ends near the end of a 8 KiB metadata block
+/// has its body in the next block; many varied inodes make that happen.
+#[test]
+fn squashfs_inodes_straddling_metadata_blocks() {
+    let e = env("sqstraddle");
+    let tree = e.root.join("tree");
+    make_tree(&tree, true);
+    fs::remove_file(tree.join("usr/lib/big.bin")).unwrap();
+    fs::create_dir_all(tree.join("usr/bin")).unwrap();
+    for i in 0..700 {
+        let p = tree.join(format!("usr/bin/f{:04}", i));
+        match i % 3 {
+            0 => std::os::unix::fs::symlink(format!("../../bin/busybox{}", "x".repeat(i % 37)), &p).unwrap(),
+            1 => fs::write(&p, noise(i * 7 % 3000, i as u32)).unwrap(),
+            _ => fs::write(&p, vec![b'a'; i % 2000]).unwrap(),
+        }
+    }
+    let node = sq_tree(&tree);
+    for comp in ["none", "gzip"] {
+        let p = e.root.join(format!("s-{}.squashfs", comp));
+        // (the synthetic writer puts every file tail in ONE fragment block: it must fit in a block)
+        fs::write(&p, squashfs_build(&node, comp, 1 << 20)).unwrap();
+        e.import(&p).unwrap_or_else(|er| panic!("{}: {}", comp, er));
+        assert_eq!(listing_noexec(&e.rootdir()), listing_noexec(&tree), "{}", comp);
+    }
+}
