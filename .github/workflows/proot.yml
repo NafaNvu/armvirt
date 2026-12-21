@@ -45,7 +45,7 @@ jobs:
       - name: Tools (real proot + qemu-user for the AArch64 guest on an x86 host)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq proot
+          sudo apt-get install -y -qq proot zip cpio bzip2 zstd squashfs-tools e2fsprogs qemu-utils
           sudo apt-get install -y -qq qemu-user-static
           command -v qemu-aarch64-static
           proot --version | head -2
@@ -65,7 +65,7 @@ jobs:
       - name: Tools (distro proot)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq proot
+          sudo apt-get install -y -qq proot zip cpio bzip2 zstd squashfs-tools e2fsprogs qemu-utils
           proot --version 2>&1 | head -2 || true
           uname -a
       - run: cargo build --release

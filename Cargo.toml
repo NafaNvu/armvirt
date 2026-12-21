@@ -1,6 +1,6 @@
 [package]
 name = "armbox"
-version = "0.7.4"
+version = "0.7.5"
 edition = "2021"
 description = "ArmBox: lightweight ARM (AArch64, ARMv7, ARMv6) Linux guest virtualization manager"
 license = "MIT"

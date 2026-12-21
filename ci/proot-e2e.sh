@@ -87,6 +87,58 @@ step "config and export/import roundtrip"
 "$BIN" proot import br2 out.tar.gz
 [ "$("$BIN" proot run br2 -- /bin/uname -m)" = "$WANT" ] || fail "re-imported export"
 
+step "every rootfs format: re-pack the same Buildroot rootfs and run it under real proot"
+SRC="$ARMBOX_HOME/rootfs/br/root"
+F=$(mktemp -d)
+tested=""
+try_fmt() { # name file
+  "$BIN" proot import fmt "$2" --force || fail "import $1"
+  [ "$("$BIN" proot run fmt -- /bin/uname -m)" = "$WANT" ] || fail "$1: uname -m"
+  "$BIN" proot run fmt -- /bin/cat /etc/os-release | grep -qi buildroot || fail "$1: os-release"
+  [ "$("$BIN" proot run fmt -- /bin/ls -l /bin/sh | grep -c -- '->')" = 1 ] || fail "$1: /bin/sh is not a symlink"
+  tested="$tested $1"; echo "format ok: $1"
+}
+have() { command -v "$1" >/dev/null 2>&1; }
+try_fmt tar "$TAR"
+have gzip  && { gzip -kc "$TAR" > "$F/r.tar.gz"; try_fmt tar.gz "$F/r.tar.gz"; cp "$F/r.tar.gz" "$F/noext"; try_fmt tar.gz-no-extension "$F/noext"; }
+have xz    && { xz -kc "$TAR" > "$F/r.tar.xz"; try_fmt tar.xz "$F/r.tar.xz"; }
+have bzip2 && { bzip2 -kc "$TAR" > "$F/r.tar.bz2"; try_fmt tar.bz2 "$F/r.tar.bz2"; }
+have zstd  && { zstd -q -c "$TAR" > "$F/r.tar.zst"; try_fmt tar.zst "$F/r.tar.zst"; }
+have zip   && { (cd "$SRC" && zip -qry "$F/r.zip" .); try_fmt zip "$F/r.zip"; }
+have cpio  && { (cd "$SRC" && find . | cpio -o -H newc --quiet > "$F/r.cpio"); try_fmt cpio "$F/r.cpio"; gzip -kc "$F/r.cpio" > "$F/r.cpio.gz"; try_fmt cpio.gz "$F/r.cpio.gz"; }
+if have mke2fs; then
+  truncate -s 256M "$F/r.ext4"; mke2fs -q -F -t ext4 -d "$SRC" "$F/r.ext4"; try_fmt ext4 "$F/r.ext4"
+  have xz && { xz -kc "$F/r.ext4" > "$F/r.ext4.xz"; try_fmt ext4.xz "$F/r.ext4.xz"; }
+  # a partitioned raw disk: 1 MiB gap, one ext4 partition (MBR written with python)
+  python3 - "$F/r.ext4" "$F/disk.img" <<'PY'
+import sys,struct
+data=open(sys.argv[1],'rb').read()
+mbr=bytearray(512)
+mbr[446+4]=0x83
+struct.pack_into('<II',mbr,446+8,2048,(len(data)+511)//512)
+mbr[510:512]=b'\x55\xaa'
+open(sys.argv[2],'wb').write(bytes(mbr)+b'\0'*(2048*512-512)+data)
+PY
+  try_fmt raw-disk-mbr "$F/disk.img"
+fi
+if have mksquashfs; then
+  mksquashfs "$SRC" "$F/r.squashfs" -noappend -no-xattrs -quiet >/dev/null && try_fmt squashfs-gzip "$F/r.squashfs"
+  mksquashfs "$SRC" "$F/r2.squashfs" -noappend -no-xattrs -comp xz -quiet >/dev/null && try_fmt squashfs-xz "$F/r2.squashfs"
+fi
+if have qemu-img && [ -f "$F/disk.img" ]; then
+  qemu-img convert -f raw -O qcow2 "$F/disk.img" "$F/r.qcow2" && try_fmt qcow2 "$F/r.qcow2"
+  qemu-img convert -f raw -O vpc "$F/disk.img" "$F/r.vhd" && try_fmt vhd "$F/r.vhd"
+  qemu-img convert -f raw -O vhdx "$F/disk.img" "$F/r.vhdx" && try_fmt vhdx "$F/r.vhdx"
+  qemu-img convert -f raw -O vmdk -o subformat=monolithicSparse "$F/disk.img" "$F/r.vmdk" && try_fmt vmdk "$F/r.vmdk"
+fi
+# Docker "save" style image (classic layout) holding the rootfs as one layer
+mkdir -p "$F/dk/l1" && cp "$TAR" "$F/dk/l1/layer.tar"
+echo '[{"Config":"c.json","RepoTags":["t:1"],"Layers":["l1/layer.tar"]}]' > "$F/dk/manifest.json"; echo '{}' > "$F/dk/c.json"
+(cd "$F/dk" && tar -cf "$F/docker.tar" .); try_fmt docker-save "$F/docker.tar"
+echo "formats exercised with real proot:$tested"
+"$BIN" proot rm fmt
+rm -rf "$F"
+
 step "re-import with --force and remove"
 "$BIN" proot import br "$TAR" --force
 "$BIN" proot rm br

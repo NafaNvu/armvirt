@@ -219,6 +219,80 @@ impl<'a> Ext<'a> {
         Some(out)
     }
 
+    /// Streams the whole file into `w`. None if the inode is unreadable (inline data, bad extents) or the write fails.
+    pub fn write_file(&self, i: &Inode, w: &mut dyn std::io::Write) -> Option<u64> {
+        if i.flags & INO_INLINE != 0 || i.size > 1 << 42 {
+            return None;
+        }
+        let bs = self.bs as usize;
+        let nblk = i.size.div_ceil(self.bs) as usize;
+        let blks = self.blocks(i, nblk)?;
+        let mut left = i.size;
+        for b in 0..nblk {
+            let data = match blks.get(b).copied().flatten() {
+                Some(p) => self.block(p),
+                None => vec![0u8; bs],
+            };
+            let n = left.min(self.bs) as usize;
+            if data.len() < n {
+                return None;
+            }
+            w.write_all(&data[..n]).ok()?;
+            left -= n as u64;
+        }
+        Some(i.size)
+    }
+
+    /// Walks the whole tree from the root inode. Refuses directory loops. Skips "lost+found".
+    pub fn walk(&self, sink: &mut dyn super::rootfs::Sink) -> Result<(), String> {
+        let root = self.inode(2).ok_or("ext: the root inode cannot be read")?;
+        if !root.is_dir() {
+            return Err("ext: the root inode is not a directory".into());
+        }
+        let mut seen_files = std::collections::HashMap::new();
+        let mut seen_dirs = std::collections::HashSet::new();
+        seen_dirs.insert(2u32);
+        self.walk_dir(&root, "", sink, &mut seen_files, &mut seen_dirs, 0)
+    }
+
+    fn walk_dir(&self, dir: &Inode, prefix: &str, sink: &mut dyn super::rootfs::Sink, files: &mut std::collections::HashMap<u32, String>, dirs: &mut std::collections::HashSet<u32>, depth: u32) -> Result<(), String> {
+        use super::rootfs::Item;
+        if depth > 128 {
+            return Err("ext: directories are nested too deeply (corrupt image?)".into());
+        }
+        let mut ents = self.list(dir);
+        ents.sort_by(|a, b| a.name.cmp(&b.name));
+        for e in ents {
+            if e.name == "." || e.name == ".." || e.name.is_empty() || e.name.contains('/') || (depth == 0 && e.name == "lost+found") {
+                continue;
+            }
+            let path = if prefix.is_empty() { e.name.clone() } else { format!("{}/{}", prefix, e.name) };
+            let i = self.inode(e.ino).ok_or_else(|| format!("ext: cannot read inode {} ('{}')", e.ino, path))?;
+            let mode = (i.mode & 0o7777) as u32;
+            if i.is_dir() {
+                if !dirs.insert(e.ino) {
+                    return Err(format!("ext: directory loop at '{}' (corrupt image)", path));
+                }
+                sink.put(&path, mode, Item::Dir)?;
+                self.walk_dir(&i, &path, sink, files, dirs, depth + 1)?;
+            } else if i.is_file() {
+                if let Some(first) = files.get(&e.ino) {
+                    sink.put(&path, mode, Item::Hardlink(first.clone()))?;
+                    continue;
+                }
+                files.insert(e.ino, path.clone());
+                let mut f = |w: &mut dyn std::io::Write| self.write_file(&i, w).is_some();
+                sink.put(&path, mode, Item::File { size: i.size, data: &mut f })?;
+            } else if i.is_symlink() {
+                let t = self.read(&i, 4096).ok_or_else(|| format!("ext: cannot read the symlink '{}'", path))?;
+                sink.put(&path, mode, Item::Symlink(String::from_utf8_lossy(&t).into_owned()))?;
+            } else {
+                sink.put(&path, mode, Item::Special)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn list(&self, dir: &Inode) -> Vec<DirEnt> {
         let data = match self.read(dir, 16 << 20) {
             Some(d) => d,

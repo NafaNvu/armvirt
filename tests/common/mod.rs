@@ -329,3 +329,5 @@ pub fn iso(path: &Path, s: &IsoSpec) {
     }
     std::fs::write(path, img).unwrap();
 }
+
+pub mod fixtures;

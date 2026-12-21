@@ -19,6 +19,8 @@ pub mod hwdb;
 pub mod inflate;
 pub mod plan;
 pub mod proot;
+pub mod unpack;
+pub mod xz;
 pub mod pty;
 pub mod image;
 pub mod log;

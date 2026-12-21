@@ -309,3 +309,25 @@ Real-device facts from that report: no `/dev/kvm`, `/sys/fs/selinux/enforce` unr
 ## ArmBox 0.7.2 — proot bundled in the Android APK (user-approved)
 
 The APK build now fetches the Termux build of proot (+ libtalloc) from packages.termux.dev (`android/fetch-proot.sh`, best effort) and ships it as `libproot.so`, `libproot-loader.so`, `libtalloc.so`; `armbox` finds them next to `libarmbox.so` and sets `PROOT_LOADER`. The app's `targetSdk` is **28** (like Termux) because from targetSdk 29 Android 10+ forbids executing files from the app's data directory, which proot must do inside the rootfs. Android shows an "built for an older version" notice at install. Third-party binary, not built by ArmBox, GPL-2.0 (proot). **Unvalidated on a device until the user runs it.**
+
+## ArmBox 0.7.3 / 0.7.4 — report and UI
+
+0.7.3: the Android "Full report" also runs `proot check` on every imported rootfs. 0.7.4: dark card UI and vector app icon (not yet seen on a device by the author; the user reports).
+
+## ArmBox 0.7.5 — `proot import` reads every common rootfs/OS format
+
+`armbox proot import NAME SOURCE` (and `proot boot`, and the Android file picker) now recognise the source **by content, not by file name**:
+
+| Source | Status |
+|---|---|
+| tar (ustar/GNU/pax/v7), `.tar.gz/.tgz`, `.tar.xz` (gzip and xz decoded **by ArmBox itself**, no external tool) | tested (real tools) |
+| `.tar.bz2`, `.tar.zst` | tested, needs `bzip2` / `zstd` on PATH (not built in) |
+| zip (stored/deflate, Unix modes and symlinks; a zip wrapping one archive/image imports that) | tested with real `zip`; zip64 only partly (local-header zip64, not >4 GiB offsets) |
+| cpio newc/crc/odc (+ `.gz`/`.xz`), initramfs hard links | tested (synthetic writer) and in CI (real `cpio`) |
+| ext2/3/4 images, SquashFS (none/gzip/xz) images | tested (real `mke2fs -d`; synthetic squashfs, real `mksquashfs` in CI) |
+| raw disks with MBR or GPT (root partition picked), qcow2, VHD (fixed/dynamic), VHDX, VMDK sparse | tested (synthetic writers; real `qemu-img` in CI) |
+| Docker `save` tar and OCI image layouts (layers in order, whiteouts, multi-platform index prefers arm64) | tested (synthetic) |
+| plain directory | tested |
+| Compressed disk images (`.img.xz`, `.img.gz`) | tested; decompressed to a temporary file first (needs free space) |
+
+**Not supported** (clear error): 7z, rar, ISO9660, btrfs/erofs/xfs/ntfs/FAT images, encrypted zip, BCJ/delta-filtered xz and legacy `.lzma`, ext4 inline-data files, squashfs lzma/lzo/lz4. The xz integrity check (CRC/SHA) is not verified. Safety: no `..`, never writes through a symlink, strips setuid, skips device nodes, refuses loops in corrupt images. `cargo test --test unpack` also truncates/bit-flips every format to prove corrupt input is an error, not a panic.

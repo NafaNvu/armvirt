@@ -60,14 +60,16 @@ fn find_qemu_user(guest: &str) -> Option<PathBuf> {
 }
 
 // ------------------------------------------------------------------------------------------- decompression
-struct Decomp {
+pub(crate) struct Decomp {
     r: ChildStdout,
     child: Child,
     tool: &'static str,
 }
 
-enum Source {
+pub(crate) enum Source {
     Plain(fs::File),
+    Gz(Box<crate::inflate::Inflate<std::io::BufReader<fs::File>>>),
+    Xz(Box<crate::xz::XzReader<std::io::BufReader<fs::File>>>),
     Piped(Decomp),
 }
 
@@ -75,20 +77,26 @@ impl Read for Source {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Source::Plain(f) => f.read(b),
+            Source::Gz(g) => g.read(b),
+            Source::Xz(x) => x.read(b),
             Source::Piped(d) => d.r.read(b),
         }
     }
 }
 
-fn open_archive(path: &Path) -> Result<Source, String> {
+pub(crate) fn open_archive(path: &Path) -> Result<Source, String> {
     let mut f = fs::File::open(path).map_err(|e| format!("{}: {}", path.display(), e))?;
     let mut magic = [0u8; 6];
     let n = f.read(&mut magic).map_err(|e| e.to_string())?;
-    let (tool, args): (&'static str, &[&str]) = if n >= 2 && magic[..2] == [0x1f, 0x8b] {
-        ("gzip", &["-dc"])
-    } else if n >= 6 && magic == [0xfd, b'7', b'z', b'X', b'Z', 0] {
-        ("xz", &["-dc"])
-    } else if n >= 4 && magic[..4] == [0x28, 0xb5, 0x2f, 0xfd] {
+    std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    // gzip and xz are decoded by ArmBox itself (a phone has neither tool); bzip2 and zstd need the system tool
+    if n >= 2 && magic[..2] == [0x1f, 0x8b] {
+        return Ok(Source::Gz(Box::new(crate::inflate::gunzip(std::io::BufReader::new(f)).map_err(|e| format!("gzip: {}", e))?)));
+    }
+    if n >= 6 && magic == [0xfd, b'7', b'z', b'X', b'Z', 0] {
+        return Ok(Source::Xz(Box::new(crate::xz::XzReader::new(std::io::BufReader::new(f)))));
+    }
+    let (tool, args): (&'static str, &[&str]) = if n >= 4 && magic[..4] == [0x28, 0xb5, 0x2f, 0xfd] {
         ("zstd", &["-dc"])
     } else if n >= 3 && &magic[..3] == b"BZh" {
         ("bzip2", &["-dc"])
@@ -105,6 +113,27 @@ fn open_archive(path: &Path) -> Result<Source, String> {
     Ok(Source::Piped(Decomp { r, child, tool }))
 }
 
+/// Extracts a (possibly compressed) tar file; waits for an external decompressor and checks its exit status.
+pub(crate) fn extract_tar_file(path: &Path, dest: &Path, layer: bool) -> Result<ExtractReport, String> {
+    let mut src = open_archive(path)?;
+    let rep = extract_tar_opts(&mut src, dest, layer);
+    let fin = drain_check(src);
+    let rep = rep?;
+    fin?;
+    Ok(rep)
+}
+
+pub(crate) fn drain_check(src: Source) -> Result<(), String> {
+    if let Source::Piped(mut d) = src {
+        let _ = std::io::copy(&mut d.r, &mut std::io::sink()); // drain so the decompressor can finish
+        let st = d.child.wait().map_err(|e| e.to_string())?;
+        if !st.success() {
+            return Err(format!("the {} stream is corrupt or truncated", d.tool));
+        }
+    }
+    Ok(())
+}
+
 // ------------------------------------------------------------------------------------------- tar extraction
 #[derive(Debug, Default)]
 pub struct ExtractReport {
@@ -116,7 +145,7 @@ pub struct ExtractReport {
     pub bytes: u64,
 }
 
-fn components(name: &str) -> Result<Vec<String>, String> {
+pub(crate) fn components(name: &str) -> Result<Vec<String>, String> {
     let mut v = vec![];
     for c in name.split('/') {
         match c {
@@ -129,7 +158,7 @@ fn components(name: &str) -> Result<Vec<String>, String> {
 }
 
 /// Creates the parent directories of `comps` below `dest`, refusing to go through a symlink.
-fn prepare_parent(dest: &Path, comps: &[String]) -> Result<PathBuf, String> {
+pub(crate) fn prepare_parent(dest: &Path, comps: &[String]) -> Result<PathBuf, String> {
     let mut cur = dest.to_path_buf();
     for c in &comps[..comps.len().saturating_sub(1)] {
         cur.push(c);
@@ -146,7 +175,7 @@ fn prepare_parent(dest: &Path, comps: &[String]) -> Result<PathBuf, String> {
     Ok(cur.join(comps.last().ok_or("empty entry name")?))
 }
 
-fn remove_existing(p: &Path) -> Result<(), String> {
+pub(crate) fn remove_existing(p: &Path) -> Result<(), String> {
     match fs::symlink_metadata(p) {
         Ok(m) if m.is_dir() => Err(format!("archive conflict: {} is a directory", p.display())),
         Ok(_) => fs::remove_file(p).map_err(|e| e.to_string()),
@@ -193,7 +222,13 @@ fn skip_pad<R: Read>(r: &mut R, size: u64) -> Result<(), String> {
 /// Extracts a tar stream (ustar / GNU / pax; files, directories, symlinks, hard links) below `dest`.
 /// Safe on purpose: no '..', never writes through a symlink, strips setuid/setgid, skips device nodes and
 /// FIFOs (an unprivileged user cannot create them; proot binds the host /dev instead).
-pub fn extract_tar<R: Read>(mut r: R, dest: &Path) -> Result<ExtractReport, String> {
+pub fn extract_tar<R: Read>(r: R, dest: &Path) -> Result<ExtractReport, String> {
+    extract_tar_opts(r, dest, false)
+}
+
+/// `layer` = this tar is a container-image layer: `.wh.NAME` deletes NAME, `.wh..wh..opq` empties the directory,
+/// and an entry may replace an existing entry of another type.
+pub fn extract_tar_opts<R: Read>(mut r: R, dest: &Path, layer: bool) -> Result<ExtractReport, String> {
     let mut rep = ExtractReport::default();
     let (mut long_name, mut long_link): (Option<String>, Option<String>) = (None, None);
     let (mut pax_path, mut pax_link): (Option<String>, Option<String>) = (None, None);
@@ -257,6 +292,51 @@ pub fn extract_tar<R: Read>(mut r: R, dest: &Path) -> Result<ExtractReport, Stri
                 continue;
             }
             return Err(format!("unusable archive entry name '{}'", name));
+        }
+        if layer {
+            let last = comps[comps.len() - 1].clone();
+            if let Some(victim) = last.strip_prefix(".wh.") {
+                skip_pad(&mut r, size)?;
+                let mut pc = comps.clone();
+                if victim == ".wh..opq" {
+                    pc.pop();
+                    if pc.is_empty() {
+                        if let Ok(rd) = fs::read_dir(dest) {
+                            for e in rd.flatten() {
+                                rm_rf(&e.path()).or_else(|_| fs::remove_file(e.path()).map_err(|e| e.to_string()))?;
+                            }
+                        }
+                    } else {
+                        pc.push("x".into());
+                        let d = prepare_parent(dest, &pc)?.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+                        if let Ok(rd) = fs::read_dir(&d) {
+                            for e in rd.flatten() {
+                                if fs::symlink_metadata(e.path()).map(|m| m.is_dir()).unwrap_or(false) {
+                                    rm_rf(&e.path())?;
+                                } else {
+                                    fs::remove_file(e.path()).map_err(|e| e.to_string())?;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let n = pc.len() - 1;
+                    pc[n] = victim.to_string();
+                    let t = prepare_parent(dest, &pc)?;
+                    match fs::symlink_metadata(&t) {
+                        Ok(m) if m.is_dir() => rm_rf(&t)?,
+                        Ok(_) => fs::remove_file(&t).map_err(|e| e.to_string())?,
+                        Err(_) => {}
+                    }
+                }
+                continue;
+            }
+            let t = prepare_parent(dest, &comps)?;
+            if let Ok(m) = fs::symlink_metadata(&t) {
+                if m.is_dir() != (ty == b'5') {
+                    if m.is_dir() { rm_rf(&t)?; } else { fs::remove_file(&t).map_err(|e| e.to_string())?; }
+                }
+            }
         }
         match ty {
             b'0' | 0 | b'7' => {
@@ -391,7 +471,7 @@ pub fn detect_arch(root: &Path) -> Option<&'static str> {
 
 // ------------------------------------------------------------------------------------------- store
 /// Guests may leave read-only directories behind (through proot's fake root); make them removable first.
-fn make_writable(p: &Path) {
+pub(crate) fn make_writable(p: &Path) {
     if let Ok(m) = fs::symlink_metadata(p) {
         if m.is_dir() {
             let _ = fs::set_permissions(p, fs::Permissions::from_mode(m.permissions().mode() | 0o700));
@@ -403,7 +483,7 @@ fn make_writable(p: &Path) {
         }
     }
 }
-fn rm_rf(p: &Path) -> Result<(), String> {
+pub(crate) fn rm_rf(p: &Path) -> Result<(), String> {
     make_writable(p);
     fs::remove_dir_all(p).map_err(|e| format!("cannot remove {}: {}", p.display(), e))
 }
@@ -434,22 +514,16 @@ pub fn import_rootfs(store: &Store, name: &str, archive: &Path, force: bool) -> 
     let stage = rootfs_base(store).join(format!(".stage-{}-{}", std::process::id(), name));
     let _ = rm_rf(&stage);
     fs::create_dir_all(root_of(&stage)).map_err(|e| e.to_string())?;
+    let mut unpack_notes: Vec<String> = vec![];
     let res = (|| {
         if archive.is_dir() {
             return copy_tree_into(archive, &root_of(&stage));
         }
-        let mut src = open_archive(archive)?;
-        let rep = extract_tar(&mut src, &root_of(&stage));
-        if let Source::Piped(mut d) = src {
-            let _ = std::io::copy(&mut d.r, &mut std::io::sink()); // drain so the decompressor can finish
-            let st = d.child.wait().map_err(|e| e.to_string())?;
-            let rep = rep?;
-            if !st.success() {
-                return Err(format!("the {} stream is corrupt or truncated", d.tool));
-            }
-            return Ok(rep);
-        }
-        rep
+        let scratch = stage.join("tmp");
+        fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
+        let r = crate::unpack::extract_any(archive, &root_of(&stage), &scratch, &mut unpack_notes);
+        let _ = rm_rf(&scratch);
+        r
     })();
     let rep = match res {
         Ok(r) => r,
@@ -458,7 +532,7 @@ pub fn import_rootfs(store: &Store, name: &str, archive: &Path, force: bool) -> 
             return Err(e);
         }
     };
-    let mut notes = vec![];
+    let mut notes = unpack_notes;
     if let Some(top) = strip_single_top(&root_of(&stage)) {
         notes.push(format!("the archive had a single top-level directory '{}': its contents are now the rootfs", top));
     }
@@ -545,7 +619,7 @@ fn strip_single_top(root: &Path) -> Option<String> {
 }
 
 /// Copies a rootfs directory (symlinks are copied as symlinks, never followed; special files are skipped).
-fn copy_tree_into(src: &Path, dest: &Path) -> Result<ExtractReport, String> {
+pub(crate) fn copy_tree_into(src: &Path, dest: &Path) -> Result<ExtractReport, String> {
     let mut rep = ExtractReport::default();
     let canon_dest = fs::canonicalize(dest).map_err(|e| e.to_string())?;
     if canon_dest.starts_with(fs::canonicalize(src).map_err(|e| e.to_string())?) {

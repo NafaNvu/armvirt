@@ -12,6 +12,23 @@ pub trait RootFs {
     fn exists(&self, path: &str) -> bool;
 }
 
+/// One filesystem object handed to a [`Sink`] while a whole image is walked (used to import a rootfs from an image).
+pub enum Item<'a> {
+    Dir,
+    /// Regular file: call `data` once to stream the contents into a writer; it returns false when they are unreadable.
+    File { size: u64, data: &'a mut dyn FnMut(&mut dyn Write) -> bool },
+    Symlink(String),
+    /// Another name of a file that was already delivered (path relative to the root).
+    Hardlink(String),
+    /// Device node, FIFO, socket: cannot be created without root.
+    Special,
+}
+
+/// Receives the tree of an image in parent-before-child order. `path` is relative ("etc/passwd"), never starts with '/'.
+pub trait Sink {
+    fn put(&mut self, path: &str, mode: u32, item: Item<'_>) -> Result<(), String>;
+}
+
 /// Decompresses `data` with a system tool (xz, zstd). Used where ArmBox has no built-in decoder.
 pub fn pipe_decompress(tool: &str, args: &[&str], data: &[u8]) -> Result<Vec<u8>, String> {
     let mut c = Command::new(tool).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| format!("the '{}' tool is not installed (ArmBox has no built-in decoder for this compression)", tool))?;

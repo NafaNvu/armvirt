@@ -1,4 +1,4 @@
-//! Read-only SquashFS 4.x reader. Compression: gzip (built in), xz and zstd (through the system tools).
+//! Read-only SquashFS 4.x reader. Compression: gzip and xz (built in), zstd (through the system tool).
 //! lzma/lzo/lz4 are not supported: `open` succeeds, reads then return None.
 //! Handles basic/extended directories, files (blocks + fragments + sparse blocks) and symlinks.
 //! Not supported: xattrs (ignored), compressed-options blocks are skipped.
@@ -53,7 +53,7 @@ impl<'a> Squash<'a> {
     fn decompress(&self, data: &[u8], max: usize) -> Option<Vec<u8>> {
         match self.comp {
             1 => zlib_decode(data, max),
-            4 => pipe_decompress("xz", &["-dc", "--format=xz"], data).ok(),
+            4 => crate::xz::decode_all(data, max).ok(),
             6 => pipe_decompress("zstd", &["-dc"], data).ok(),
             _ => None,
         }
@@ -247,6 +247,100 @@ impl<'a> Squash<'a> {
         }
         out.truncate(want);
         Some(out)
+    }
+}
+
+impl Squash<'_> {
+    /// Streams a file node into `w` (block by block, so big files never sit in memory).
+    fn write_node(&self, n: &Node, w: &mut dyn std::io::Write) -> Option<u64> {
+        let Node::File { start, size, frag, foff, blocks } = n else { return None };
+        let mut left = *size;
+        let mut at = *start;
+        for word in blocks {
+            if left == 0 {
+                break;
+            }
+            let b = self.data_block(at, *word, self.block_size as usize)?;
+            let k = (b.len() as u64).min(left) as usize;
+            w.write_all(&b[..k]).ok()?;
+            left -= k as u64;
+            at += (*word & 0x00FF_FFFF) as u64;
+        }
+        if left > 0 {
+            if *frag == 0xFFFF_FFFF || *frag >= self.frag_count {
+                return None;
+            }
+            let ptr = self.src.read_at(self.base + self.frag_table + (*frag / 512) as u64 * 8, 8);
+            if ptr.len() < 8 {
+                return None;
+            }
+            let ent = self.meta_block(le64(&ptr, 0))?.0;
+            let o = (*frag % 512) as usize * 16;
+            if ent.len() < o + 12 {
+                return None;
+            }
+            let fb = self.data_block(le64(&ent, o), le32(&ent, o + 8), self.block_size as usize)?;
+            let fo = *foff as usize;
+            if fb.len() < fo + left as usize {
+                return None;
+            }
+            w.write_all(&fb[fo..fo + left as usize]).ok()?;
+        }
+        Some(*size)
+    }
+
+    fn mode_of(&self, iref: u64) -> u32 {
+        self.read_meta(self.inode_table, iref >> 16, (iref & 0xFFFF) as usize, 4).map(|h| le16(&h, 2) as u32 & 0o7777).unwrap_or(0o644)
+    }
+
+    /// Walks the whole tree from the root inode. Refuses directory loops.
+    pub fn walk(&self, sink: &mut dyn super::rootfs::Sink) -> Result<(), String> {
+        let mut files = std::collections::HashMap::new();
+        let mut dirs = std::collections::HashSet::new();
+        dirs.insert(self.root);
+        match self.node(self.root) {
+            Some(Node::Dir { block, off, size }) => self.walk_dir(block, off, size, "", sink, &mut files, &mut dirs, 0),
+            _ => Err("squashfs: the root inode cannot be read".into()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_dir(&self, block: u64, off: u16, size: u32, prefix: &str, sink: &mut dyn super::rootfs::Sink, files: &mut std::collections::HashMap<u64, String>, dirs: &mut std::collections::HashSet<u64>, depth: u32) -> Result<(), String> {
+        use super::rootfs::Item;
+        if depth > 128 {
+            return Err("squashfs: directories are nested too deeply (corrupt image?)".into());
+        }
+        let mut ents = self.dir_entries(block, off, size).ok_or("squashfs: a directory cannot be read (unsupported compression or corrupt image)")?;
+        ents.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, iref, _) in ents {
+            if name == "." || name == ".." || name.is_empty() || name.contains('/') {
+                continue;
+            }
+            let path = if prefix.is_empty() { name.clone() } else { format!("{}/{}", prefix, name) };
+            let node = self.node(iref).ok_or_else(|| format!("squashfs: cannot read the inode of '{}'", path))?;
+            let mode = self.mode_of(iref);
+            match node {
+                Node::Dir { block, off, size } => {
+                    if !dirs.insert(iref) {
+                        return Err(format!("squashfs: directory loop at '{}' (corrupt image)", path));
+                    }
+                    sink.put(&path, mode, Item::Dir)?;
+                    self.walk_dir(block, off, size, &path, sink, files, dirs, depth + 1)?;
+                }
+                Node::File { size, .. } => {
+                    if let Some(first) = files.get(&iref) {
+                        sink.put(&path, mode, Item::Hardlink(first.clone()))?;
+                        continue;
+                    }
+                    files.insert(iref, path.clone());
+                    let mut f = |w: &mut dyn std::io::Write| self.write_node(&node, w).is_some();
+                    sink.put(&path, mode, Item::File { size, data: &mut f })?;
+                }
+                Node::Symlink(t) => sink.put(&path, mode, Item::Symlink(t))?,
+                Node::Other => sink.put(&path, mode, Item::Special)?,
+            }
+        }
+        Ok(())
     }
 }
 

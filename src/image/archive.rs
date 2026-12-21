@@ -92,9 +92,9 @@ pub fn open_stream(path: &Path, comp: &str) -> Result<Box<dyn Read>, String> {
     match comp {
         "none" => Ok(Box::new(io::BufReader::new(f))),
         "gzip" => Ok(Box::new(inflate::gunzip(io::BufReader::new(f)).map_err(|e| format!("gzip: {}", e))?)),
+        "xz" => Ok(Box::new(crate::xz::XzReader::new(io::BufReader::new(f)))),
         tool => {
             let (cmd, arg) = match tool {
-                "xz" => ("xz", "-dc"),
                 "bzip2" => ("bzip2", "-dc"),
                 _ => ("zstd", "-dc"),
             };
