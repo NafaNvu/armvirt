@@ -144,7 +144,7 @@ step "pi mode: info, plan, up"
 "$BIN" pi plan "$TAR" | tee pi-plan.txt
 grep -q "Guest arch: aarch64" pi-plan.txt || fail "pi plan arch"
 if [ "$(uname -m)" = "aarch64" ]; then
-  OUT=$("$BIN" pi up "$TAR" --name piup -- /bin/uname -m 2>pi-up.err) || { cat pi-up.err; fail "pi up"; }
+  OUT=$("$BIN" pi up "$TAR" --name piup -- /bin/uname -m 2>pi-up.err | tr -d '\r') || { cat pi-up.err; fail "pi up"; }
   [ "$OUT" = "aarch64" ] || fail "pi up printed '$OUT'"
   grep -q "userland route: native" pi-up.err || fail "pi up route"
   "$BIN" proot rm piup
