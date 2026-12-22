@@ -139,6 +139,20 @@ echo "formats exercised with real proot:$tested"
 "$BIN" proot rm fmt
 rm -rf "$F"
 
+step "pi mode: info, plan, up"
+"$BIN" pi info || [ $? = 2 ] || fail "pi info"   # exit 2 = not a Raspberry Pi (CI runners are not)
+"$BIN" pi plan "$TAR" | tee pi-plan.txt
+grep -q "Guest arch: aarch64" pi-plan.txt || fail "pi plan arch"
+if [ "$(uname -m)" = "aarch64" ]; then
+  OUT=$("$BIN" pi up "$TAR" --name piup -- /bin/uname -m 2>pi-up.err) || { cat pi-up.err; fail "pi up"; }
+  [ "$OUT" = "aarch64" ] || fail "pi up printed '$OUT'"
+  grep -q "userland route: native" pi-up.err || fail "pi up route"
+  "$BIN" proot rm piup
+else
+  if "$BIN" pi up "$TAR" --name piup 2>pi-up.err; then fail "pi up should refuse on a non-ARM host"; fi
+  grep -q "cannot run this as userland here" pi-up.err || fail "pi up refusal message"
+fi
+
 step "re-import with --force and remove"
 "$BIN" proot import br "$TAR" --force
 "$BIN" proot rm br

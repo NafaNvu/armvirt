@@ -331,3 +331,13 @@ The APK build now fetches the Termux build of proot (+ libtalloc) from packages.
 | Compressed disk images (`.img.xz`, `.img.gz`) | tested; decompressed to a temporary file first (needs free space) |
 
 **Not supported** (clear error): 7z, rar, ISO9660, btrfs/erofs/xfs/ntfs/FAT images, encrypted zip, BCJ/delta-filtered xz and legacy `.lzma`, ext4 inline-data files, squashfs lzma/lzo/lz4. The xz integrity check (CRC/SHA) is not verified. Safety: no `..`, never writes through a symlink, strips setuid, skips device nodes, refuses loops in corrupt images. `cargo test --test unpack` also truncates/bit-flips every format to prove corrupt input is an error, not a panic.
+
+## ArmBox 0.8 — Pi mode (`armbox pi`)
+
+For ArmBox running **on a Raspberry Pi** (or any ARM board):
+
+- `armbox pi info` — decodes the board revision (model, SoC, max ISA), CPU cores, RAM, whether KVM is really usable (live `KVM_CREATE_VM` probe), whether KVM can run 32-bit guest kernels (Pi 5's Cortex-A76 cannot), power and thermal state from `vcgencmd` (under-voltage / throttling, now and since boot), tools present (proot, qemu-system), and plain-language advice. Exit code 2 when the machine is not a Pi.
+- `armbox pi plan FILE` — for a rootfs/archive/disk image/directory: which routes exist on this board (userland via proot, whole OS via VM with KVM or TCG) and why not when one does not.
+- `armbox pi up FILE [--name N] [--vm] [--dry-run] [options]` — default: import FILE as a rootfs and open a shell in it (proot, no root). `--vm`: create and boot a VM from a bootable disk image (Raspberry Pi OS `.img`, distro disk images); remaining options go to `armbox create` (`--mem`, `--cpus`, `--kernel`, `--dtb`...).
+
+**Tested:** board decoding and routing with fixture boards (Pi 3/4/5/Zero, throttle bits, missing tools); CLI behaviour on a non-ARM host; `pi up --vm` create + dry-run boot against a stub qemu; `pi up` userland with real proot on a native ARM64 CI runner (not a Raspberry Pi). **Not tested on a real Raspberry Pi** (no hardware in the author's environment): the board-specific notes (Pi 3 and older lack GIC virtualisation so KVM is usually impossible; Pi 4/5 need a 64-bit kernel booted in EL2) follow Arm/Raspberry Pi documentation, and the live KVM probe always overrides them. Raspberry Pi *boot-media* tarballs (e.g. `alpine-rpi-*`) are not root filesystems; use a minirootfs or a full disk image.
