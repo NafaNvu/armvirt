@@ -12,8 +12,8 @@ android {
         // targetSdk 28 (what Termux uses): from targetSdk 29 on, Android 10+ forbids executing files from the app's
         // data directory, and proot has to execute the programs inside the rootfs it unpacks there.
         targetSdk 28
-        versionCode 15
-        versionName '0.8.0'
+        versionCode 16
+        versionName '0.8.1'
         ndk {
             abiFilters 'arm64-v8a', 'armeabi-v7a'
         }

@@ -106,6 +106,7 @@ public class MainActivity extends Activity {
 
         col.addView(section("VIRTUALIZATION & ENVIRONMENTS"));
         col.addView(card(R.drawable.ic_modes, "Modes", "Which of native / proot / qemu / pi can work here", "native / proot / qemu / pi", () -> run("modes")), lp(0, 0, 0, 10));
+        col.addView(card(R.drawable.ic_info, "Network test", "DNS + internet from the app (used by proot guests)", null, () -> run("net")), lp(0, 0, 0, 10));
         col.addView(card(R.drawable.ic_server, "List VMs", "VMs stored by ArmBox", null, () -> run("list")), lp(0, 0, 0, 10));
         col.addView(row(card(R.drawable.ic_upload, "Import rootfs", "tar, tar.gz, tar.xz", null, () -> pickRootfs()),
                 card(R.drawable.ic_bolt, "Bench integ", "Host-side, 8 MiB", null, () -> run("bench", "integ", "--mb", "8"))));
@@ -415,7 +416,7 @@ public class MainActivity extends Activity {
         show("building report (takes a few seconds) ...");
         new Thread(() -> {
             StringBuilder sb = new StringBuilder("ArmBox full report\n").append(diagnostics());
-            String[][] steps = {{"version"}, {"hw"}, {"validate"}, {"compat"}, {"modes"}, {"bench", "integ", "--mb", "8"}};
+            String[][] steps = {{"version"}, {"hw"}, {"validate"}, {"compat"}, {"modes"}, {"net"}, {"bench", "integ", "--mb", "8"}};
             for (String[] st : steps) {
                 sb.append("\n== armbox ").append(String.join(" ", st)).append(" ==\n");
                 try {

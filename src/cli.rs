@@ -55,6 +55,7 @@ USAGE: armbox <command> [options]
                             show/change guest-integration devices of a stopped VM (qemu backend, 'virt' machine for most)
   proot import|list|info|rm|run|check|which   run an ARM rootfs's userland without root through proot (not bundled; see docs)
   modes                     which of native / proot / qemu / pi can work on this machine
+  net [--dns IP] [--timeout S]  test DNS + internet from this process (explains Android's missing INTERNET permission)
   pi info|plan FILE|up FILE [--vm]   Raspberry Pi mode: identify the board (KVM, power, temperature), plan the best
                             route for an OS file, run it (userland via proot, or a VM with --vm)
   guest <vm> ping|info|exec -- CMD|push HOST GUEST [--verify]|pull GUEST HOST   guest-agent client (needs agent on + qemu-guest-agent in the guest)
@@ -248,6 +249,7 @@ fn dispatch(cmd: &str, mut a: Vec<String>) -> Result<i32, String> {
         "proot" => crate::proot::proot_cmd(&mut a),
         "modes" => crate::proot::modes_cmd(),
         "pi" => crate::pi::pi_cmd(&mut a),
+        "net" => crate::net::net_cmd(&mut a),
         "bench" if a.first().map(|x| x == "exec").unwrap_or(false) => {
             a.remove(0);
             crate::tune::bench_exec_cmd(&mut a)

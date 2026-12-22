@@ -894,9 +894,14 @@ pub fn plan_run(store: &Store, name: &str, o: &RunOpts) -> Result<Plan, String> 
     if o.dns || conf.dns.unwrap_or(android) {
         if let Some(etc) = resolve_in_root(&root, "/etc").filter(|p| p.is_dir()) {
             let rc = etc.join("resolv.conf");
-            if fs::metadata(&rc).map(|m| m.len() == 0).unwrap_or(true) && !fs::symlink_metadata(&rc).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+            let is_link = fs::symlink_metadata(&rc).map(|m| m.file_type().is_symlink()).unwrap_or(false);
+            let text = fs::read_to_string(&rc).unwrap_or_default();
+            // a missing/empty file, or one that only names loopback resolvers (Docker's 127.0.0.11, systemd's 127.0.0.53)
+            // that do not exist here, makes every lookup fail: replace it. A symlink (e.g. to ../run/...) is left alone.
+            if !crate::net::usable_resolv(&text) && !is_link {
+                let _ = fs::remove_file(&rc);
                 fs::write(&rc, "nameserver 1.1.1.1\nnameserver 8.8.8.8\n").map_err(|e| e.to_string())?;
-                notes.push("wrote /etc/resolv.conf (Android has none)".into());
+                notes.push("wrote /etc/resolv.conf (none usable: 1.1.1.1, 8.8.8.8)".into());
             }
         }
     }

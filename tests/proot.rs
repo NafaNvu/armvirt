@@ -523,3 +523,32 @@ fn shell_over_pipes_uses_a_pseudo_terminal() {
     assert!(exp.exists());
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn resolv_conf_is_made_usable_but_real_ones_are_kept() {
+    let _g = lock();
+    let (root, store, tar) = setup("resolv", if std::env::consts::ARCH == "aarch64" { 0xB7 } else { 0x3E });
+    import_rootfs(&store, "g", &tar, false).unwrap();
+    let rc = rootfs_dir(&store, "g").join("root/etc/resolv.conf");
+    let fp = fake_proot(&root);
+    let run = || plan_run(&store, "g", &RunOpts { proot: Some(fp.clone()), dns: true, ..Default::default() }).unwrap();
+    // missing -> written
+    assert!(!rc.exists());
+    let p = run();
+    assert!(fs::read_to_string(&rc).unwrap().contains("nameserver 1.1.1.1") && p.notes.iter().any(|n| n.contains("wrote /etc/resolv.conf")));
+    // loopback-only (Docker 127.0.0.11, systemd-resolved 127.0.0.53) -> replaced
+    fs::write(&rc, "nameserver 127.0.0.11\noptions ndots:0\n").unwrap();
+    run();
+    assert!(fs::read_to_string(&rc).unwrap().contains("8.8.8.8"));
+    // a usable one is left alone
+    fs::write(&rc, "nameserver 192.168.8.1\n").unwrap();
+    let p = run();
+    assert_eq!(fs::read_to_string(&rc).unwrap(), "nameserver 192.168.8.1\n");
+    assert!(!p.notes.iter().any(|n| n.contains("resolv.conf")));
+    // a symlink is never touched
+    fs::remove_file(&rc).unwrap();
+    std::os::unix::fs::symlink("../run/resolv.conf", &rc).unwrap();
+    run();
+    assert_eq!(fs::read_link(&rc).unwrap().to_str(), Some("../run/resolv.conf"));
+    let _ = fs::remove_dir_all(root);
+}

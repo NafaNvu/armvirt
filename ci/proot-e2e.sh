@@ -139,6 +139,9 @@ echo "formats exercised with real proot:$tested"
 "$BIN" proot rm fmt
 rm -rf "$F"
 
+step "network self-test (informational: runners normally have internet)"
+"$BIN" net || echo "net test failed on this runner (informational)"
+
 step "pi mode: info, plan, up"
 "$BIN" pi info || [ $? = 2 ] || fail "pi info"   # exit 2 = not a Raspberry Pi (CI runners are not)
 "$BIN" pi plan "$TAR" | tee pi-plan.txt
