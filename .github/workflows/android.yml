@@ -35,6 +35,15 @@ jobs:
           ./android/fetch-proot.sh arm64-v8a aarch64
           ./android/fetch-proot.sh armeabi-v7a arm
 
+      - name: Fetch QEMU (Termux build) + AArch64 UEFI firmware for the APK, best effort
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_NDK_LATEST_HOME}"
+          ./android/fetch-qemu.sh
+          mkdir -p /tmp/aavmf android/app/src/main/assets
+          (cd /tmp/aavmf && apt-get download qemu-efi-aarch64 && dpkg-deb -x qemu-efi-aarch64_*.deb x) || echo "WARNING: AAVMF download failed"
+          F=$(ls /tmp/aavmf/x/usr/share/AAVMF/AAVMF_CODE.fd 2>/dev/null || true)
+          [ -n "$F" ] && cp "$F" android/app/src/main/assets/AAVMF_CODE.fd && ls -l android/app/src/main/assets/AAVMF_CODE.fd || echo "WARNING: no AAVMF_CODE.fd"
+
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
