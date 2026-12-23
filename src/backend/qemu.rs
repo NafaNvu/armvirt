@@ -193,7 +193,12 @@ impl Backend for Qemu {
         };
         let mut a: Vec<String> = Vec::new();
         let mut push = |xs: &[&str]| a.extend(xs.iter().map(|s| s.to_string()));
-        push(&["-name", &c.name, "-nodefaults", "-machine"]);
+        push(&["-name", &c.name, "-nodefaults"]);
+        if let Some(d) = std::env::var_os("ARMBOX_QEMU_DATA").map(PathBuf::from).filter(|d| d.is_dir()) {
+            // a bundled QEMU (Android app) keeps keymaps/option ROMs outside its compiled-in prefix
+            push(&["-L", &d.display().to_string()]);
+        }
+        push(&["-machine"]);
         if raspi {
             push(&[&format!("{},accel=tcg", c.machine), "-m", &c.memory_mb.to_string()]);
         } else {
@@ -242,7 +247,9 @@ impl Backend for Qemu {
             }
             let v: Vec<&str> = gargs.iter().map(String::as_str).collect();
             push(&v);
-            if let Some(d) = &g.display {
+            if let Some(port) = c.extras.vnc {
+                push(&["-display", "none", "-vnc", &format!("127.0.0.1:{}", port - 5900)]);
+            } else if let Some(d) = &g.display {
                 let v: Vec<&str> = d.iter().map(String::as_str).collect();
                 push(&v);
             }
@@ -253,7 +260,10 @@ impl Backend for Qemu {
             if c.graphics {
                 warnings.push(format!("graphics ignored on {}", c.machine));
             }
-            push(&["-display", "none"]);
+            match c.extras.vnc {
+                Some(port) => push(&["-display", "none", "-vnc", &format!("127.0.0.1:{}", port - 5900)]),
+                None => push(&["-display", "none"]),
+            }
         }
 
         match c.boot_mode.as_str() {

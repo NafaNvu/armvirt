@@ -42,6 +42,8 @@ pub struct Extras {
     /// "" = none; `tcp:PORT` (127.0.0.1 only) or `unix` (socket in the VM directory).
     pub serial2: String,
     pub display: Option<(u32, u32)>,
+    /// 0.9: show the guest screen on a local VNC server (127.0.0.1:PORT, PORT >= 5900); implies a virtio-gpu + USB keyboard/tablet.
+    pub vnc: Option<u16>,
     pub mac: Option<String>,
     /// Keep a QMP control socket for this VM (needed by `suspend`/`resume`; balloon VMs already have one).
     pub qmp: bool,
@@ -78,6 +80,9 @@ impl Extras {
         if self.display.is_some() {
             v.push("display size");
         }
+        if self.vnc.is_some() {
+            v.push("VNC display");
+        }
         v
     }
 
@@ -109,6 +114,9 @@ impl Extras {
         }
         if let Some((w, h)) = self.display {
             v.push(("display".into(), format!("{}x{}", w, h)));
+        }
+        if let Some(p) = self.vnc {
+            v.push(("vnc".into(), p.to_string()));
         }
         if let Some(m) = &self.mac {
             v.push(("mac".into(), m.clone()));
@@ -150,6 +158,9 @@ impl Extras {
         e.serial2 = m.get("serial2").cloned().unwrap_or_default();
         if let Some(d) = m.get("display") {
             e.display = Some(parse_display(d)?);
+        }
+        if let Some(v) = m.get("vnc") {
+            e.vnc = Some(v.parse().map_err(|_| format!("vnc: bad port '{}'", v))?);
         }
         e.mac = m.get("mac").cloned();
         e.qmp = t("qmp");
@@ -206,6 +217,11 @@ impl Extras {
         if let Some((w, h)) = self.display {
             if !(320..=7680).contains(&w) || !(200..=4320).contains(&h) {
                 return Err("display must be between 320x200 and 7680x4320".into());
+            }
+        }
+        if let Some(p) = self.vnc {
+            if p < 5900 {
+                return Err("vnc port must be 5900 or higher (display number = port - 5900)".into());
             }
         }
         if let Some(m) = &self.mac {
@@ -343,7 +359,7 @@ pub fn net_args(c: &VmConfig, raspi: bool) -> Vec<String> {
         format!("tap,id=net0,ifname={},script=no,downscript=no", c.net.strip_prefix("tap=").unwrap_or(""))
     };
     let mac = c.extras.mac.as_ref().map(|m| format!(",mac={}", m)).unwrap_or_default();
-    let dev = if raspi { format!("usb-net,netdev=net0{}", mac) } else { format!("virtio-net-pci,netdev=net0{}", mac) };
+    let dev = if raspi { format!("usb-net,netdev=net0{}", mac) } else { format!("virtio-net-pci,netdev=net0{}{}", mac, if std::env::var_os("ARMBOX_QEMU_NOROM").is_some() { ",romfile=" } else { "" }) };
     vec!["-netdev".into(), netdev, "-device".into(), dev]
 }
 
@@ -474,11 +490,12 @@ pub fn devices_cmd(a: &mut Vec<String>) -> Result<i32, String> {
     let rm_usb = take_all(a, "--remove-usb-host")?;
     let (qmp, agent, clip, usb) = (take(a, "--qmp")?, take(a, "--agent")?, take(a, "--clipboard")?, take(a, "--usb")?);
     let (audio, serial2, display, net, mac) = (take(a, "--audio")?, take(a, "--serial2")?, take(a, "--display")?, take(a, "--net")?, take(a, "--mac")?);
+    let vnc = take(a, "--vnc")?;
     let _ = flag(a, "--show");
     let name = a.first().cloned().ok_or("devices needs a VM name")?;
     let store = crate::store::Store::open()?;
     let mut cfg = crate::vm::load(&store, &name)?;
-    let changing = !(add_share.is_empty() && rm_share.is_empty() && add_fwd.is_empty() && rm_fwd.is_empty() && add_usb.is_empty() && rm_usb.is_empty()) || [&qmp, &agent, &clip, &usb, &audio, &serial2, &display, &net, &mac].iter().any(|o| o.is_some());
+    let changing = !(add_share.is_empty() && rm_share.is_empty() && add_fwd.is_empty() && rm_fwd.is_empty() && add_usb.is_empty() && rm_usb.is_empty()) || [&qmp, &agent, &clip, &usb, &audio, &serial2, &display, &net, &mac, &vnc].iter().any(|o| o.is_some());
     if changing {
         let dir = store.vm_dir(&name);
         if crate::monitor::running_pid(&dir, &name).is_some() {
@@ -535,6 +552,12 @@ pub fn devices_cmd(a: &mut Vec<String>) -> Result<i32, String> {
         }
         if let Some(x) = serial2 {
             e.serial2 = if x == "off" { String::new() } else { x };
+        }
+        if let Some(x) = vnc {
+            e.vnc = if x == "off" { None } else { Some(x.parse().map_err(|_| "--vnc must be a port (5900+) or off")?) };
+            if e.vnc.is_some() {
+                cfg.graphics = true;
+            }
         }
         if let Some(x) = display {
             e.display = if x == "off" { None } else { Some(parse_display(&x)?) };

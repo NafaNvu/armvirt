@@ -55,10 +55,13 @@ P="$W/data/data/com.termux/files/usr"
 BIN="$P/bin/qemu-system-aarch64"
 [ -f "$BIN" ] || warn "no bin/qemu-system-aarch64 in the Termux packages"
 
-python3 - "$P" "$OUT" <<'PY' || warn "library packaging failed"
-import sys, os, re, subprocess, shutil
-P, OUT = sys.argv[1:3]
-SYSTEM = {"libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so", "libstdc++.so", "libEGL.so", "libGLESv2.so", "libvulkan.so"}
+python3 - "$P" "$OUT" "$W/bundled.txt" <<'PY' || warn "library packaging failed"
+import sys, os, re, subprocess, shutil, glob
+P, OUT, LIST = sys.argv[1:4]
+# provided by Android itself (NDK stable libraries): never bundled
+SYSTEM = {"libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so", "libEGL.so", "libGLESv2.so", "libGLESv1_CM.so",
+          "libvulkan.so", "libOpenSLES.so", "libaaudio.so", "libjnigraphics.so", "libmediandk.so", "libnativewindow.so", "libz.so.system"}
+RENAME_TO_SYSTEM = {"libEGL.so.1": "libEGL.so", "libGLESv2.so.2": "libGLESv2.so"}
 def is_elf(p):
     try:
         with open(p, "rb") as f: return f.read(4) == b"\x7fELF"
@@ -66,46 +69,55 @@ def is_elf(p):
 def dyn(p, what):
     out = subprocess.run(["readelf", "-d", p], capture_output=True, text=True).stdout
     return re.findall(r"%s[^\[]*\[(.*?)\]" % what, out)
-libdir = os.path.join(P, "lib")
-files = {}   # soname -> real path
-for dp, dn, fn in os.walk(libdir):
+files = {}   # soname or filename -> real path
+for dp, dn, fn in os.walk(os.path.join(P, "lib")):
     for f in fn:
         p = os.path.join(dp, f)
         if os.path.islink(p) or not is_elf(p) or ".so" not in f: continue
         so = (dyn(p, "Library soname") or [f])[0]
         files[so] = p
         files.setdefault(f, p)
-names = {}   # soname/filename -> unversioned name
-for so, p in files.items():
-    names[so] = re.sub(r"\.so.*$", ".so", os.path.basename(p))
-# resolve symlink-style NEEDED names too
-def target(need):
-    if need in SYSTEM: return None
-    if need in names: return names[need]
-    return None
-shutil.copy2(os.path.join(P, "bin", "qemu-system-aarch64"), os.path.join(OUT, "libqemu-system-aarch64.so"))
-done = {}
-for so, p in files.items():
-    n = names[so]
-    if n in done or n in SYSTEM: continue
-    shutil.copy2(p, os.path.join(OUT, n)); done[n] = so
-allf = [os.path.join(OUT, "libqemu-system-aarch64.so")] + [os.path.join(OUT, n) for n in done]
-missing = set()
-for f in allf:
+def unversioned(p): return re.sub(r"\.so.*$", ".so", os.path.basename(p))
+# libc++_shared comes from the NDK, not from Termux
+ndk = os.environ.get("ANDROID_NDK_HOME", "")
+cxx = glob.glob(os.path.join(ndk, "toolchains/llvm/prebuilt/*/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"))
+if cxx: files["libc++_shared.so"] = cxx[0]
+qbin = os.path.join(P, "bin", "qemu-system-aarch64")
+# only what the qemu binary really needs, transitively
+need, queue, missing = {}, list(dyn(qbin, "Shared library")), set()
+while queue:
+    n = queue.pop()
+    if n in need or n in SYSTEM or n in RENAME_TO_SYSTEM: continue
+    p = files.get(n)
+    if not p: missing.add(n); continue
+    need[n] = p
+    queue.extend(dyn(p, "Shared library"))
+name_of = {n: unversioned(p) if n != "libc++_shared.so" else n for n, p in need.items()}
+# two sonames mapping to one file name would collide
+clash = {}
+for n, t in name_of.items(): clash.setdefault(t, []).append(n)
+for t, ns in clash.items():
+    if len(ns) > 1: print("NOTE: sonames sharing file", t, ns)
+shutil.copy2(qbin, os.path.join(OUT, "libqemu-system-aarch64.so"))
+for n, p in need.items():
+    shutil.copy2(p, os.path.join(OUT, name_of[n]))
+def fix(f, is_main):
     cmd = ["patchelf", "--set-rpath", "$ORIGIN"]
-    for need in dyn(f, "Shared library"):
-        t = target(need)
-        if t and t != need: cmd += ["--replace-needed", need, t]
-        elif not t and need not in SYSTEM: missing.add(need)
-    if os.path.basename(f) != "libqemu-system-aarch64.so": cmd += ["--set-soname", os.path.basename(f)]
-    subprocess.check_call(cmd + [f])
-    os.chmod(f, 0o755)
-print("bundled libs:", len(done), "missing NEEDED (not in any package):", sorted(missing))
+    for nd in dyn(f, "Shared library"):
+        if nd in RENAME_TO_SYSTEM: cmd += ["--replace-needed", nd, RENAME_TO_SYSTEM[nd]]
+        elif nd in name_of and name_of[nd] != nd: cmd += ["--replace-needed", nd, name_of[nd]]
+    if not is_main: cmd += ["--set-soname", os.path.basename(f)]
+    subprocess.check_call(cmd + [f]); os.chmod(f, 0o755)
+fix(os.path.join(OUT, "libqemu-system-aarch64.so"), True)
+for n in need: fix(os.path.join(OUT, name_of[n]), False)
+open(LIST, "w").write("\n".join([os.path.join(OUT, "libqemu-system-aarch64.so")] + [os.path.join(OUT, name_of[n]) for n in need]))
+print("bundled libs:", len(need), "total MB:", sum(os.path.getsize(os.path.join(OUT, f)) for f in os.listdir(OUT)) // (1 << 20))
+print("UNRESOLVED NEEDED (qemu will not start):", sorted(missing))
 PY
 
 # strip (NDK llvm-strip) to keep the APK small
 S=$(ls "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-strip 2>/dev/null | head -n1)
-[ -n "$S" ] && for f in "$OUT"/libqemu-system-aarch64.so; do "$S" --strip-unneeded "$f" 2>/dev/null || true; done
+[ -n "$S" ] && while read -r f; do "$S" --strip-unneeded "$f" 2>/dev/null || true; done < "$W/bundled.txt"
 echo "--- dynamic section of qemu:"; readelf -d "$OUT/libqemu-system-aarch64.so" | grep -E "NEEDED|RUNPATH|RPATH"
 # data files: keymaps, option ROMs (not the multi-MB edk2 blobs: firmware comes from the AAVMF package)
 if [ -d "$P/share/qemu" ]; then

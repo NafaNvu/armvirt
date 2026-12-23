@@ -28,6 +28,7 @@ USAGE: armbox <command> [options]
                                          (Raspberry Pi boards: TCG only, fixed CPU/RAM)
         --arch aarch64|armv7|armv6       override the detected guest architecture
         --kernel FILE [--dtb FILE]       boot a root-filesystem/disk image with an external kernel
+        --vnc PORT                       show the guest screen on 127.0.0.1:PORT (VNC, PORT >= 5900) + virtio-gpu, keyboard, tablet
         --firmware-mode pflash|bios      (UEFI NVRAM persistence; default pflash)
   boot <name> [--dry-run] [--timeout SECS] [--until TEXT] [--backend B] [--accel A] [--verify]
         --verify  query vCPU/RAM from the VMM (QMP) and compare with the guest's own report
@@ -174,6 +175,7 @@ fn dispatch(cmd: &str, mut a: Vec<String>) -> Result<i32, String> {
                 force: flag(&mut a, "--force"),
                 no_copy: flag(&mut a, "--no-copy"),
                 pi_machine: take(&mut a, "--pi-machine")?.unwrap_or_else(|| "auto".into()),
+                vnc: num(take(&mut a, "--vnc")?, "--vnc")?,
                 firmware_mode: take(&mut a, "--firmware-mode")?,
                 arch: take(&mut a, "--arch")?,
                 kernel: take(&mut a, "--kernel")?.map(PathBuf::from),

@@ -45,6 +45,8 @@ pub struct CreateOpts {
     pub dtb: Option<PathBuf>,
     /// 0.4: virtual GPU `none|auto|2d|virgl|venus` (default `2d`).
     pub gpu: Option<String>,
+    /// 0.9: serve the guest screen on 127.0.0.1:PORT over VNC (PORT >= 5900); implies graphics with the 2d virtio-gpu.
+    pub vnc: Option<u16>,
     /// 0.4: disk I/O profile `auto|safe|fast` (default `auto` for new VMs).
     pub io: Option<String>,
     /// 0.4: virtio-balloon + QMP for live RAM adjustment (default: on for the `virt` machine).
@@ -320,6 +322,12 @@ pub fn create(store: &Store, o: &CreateOpts) -> Result<VmConfig, String> {
         cpu_affinity: "none".into(), extras: Default::default(),
             arch: ak.into(),
         };
+        if let Some(port) = o.vnc {
+            cfg.extras.vnc = Some(port);
+            cfg.graphics = true;
+            cfg.gpu = "2d".into();
+            cfg.extras.validate(&cfg.net, cfg.ssh_port)?;
+        }
         let alloc = |cfg: &mut VmConfig| -> Result<(), String> {
             let a = resources::recommend(&host, ak, &cfg.machine, o.cpus, o.memory_mb, mem_default)?;
             for n in &a.notes {
