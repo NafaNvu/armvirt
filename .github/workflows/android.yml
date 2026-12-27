@@ -48,6 +48,18 @@ jobs:
         with:
           gradle-version: '8.9'
 
+      # kunci tanda tangan disimpan supaya versi baru bisa dipasang sebagai update
+      - uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: debug-keystore-v1
+      - name: Siapkan kunci tanda tangan
+        run: |
+          KS="$HOME/.android/debug.keystore"
+          mkdir -p "$HOME/.android"
+          [ -f "$KS" ] || keytool -genkeypair -keystore "$KS" -storepass android -keypass android \
+            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=NekoLabs"
+          echo "ANDROID_USER_HOME=$HOME/.android" >> "$GITHUB_ENV"
       - name: Build debug APK
         run: gradle -p android assembleDebug --stacktrace
 
@@ -64,6 +76,17 @@ jobs:
           git -c user.name=ci -c user.email=ci@users.noreply.github.com add . 
           git -c user.name=ci -c user.email=ci@users.noreply.github.com commit -q -m "debug apk for ${GITHUB_SHA}"
           git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}" apk-latest
+
+      - name: Rilis GitHub
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(sed -n "s/.*versionName '\([^']*\)'.*/\1/p" android/app/build.gradle)
+          cp android/app/build/outputs/apk/debug/app-debug.apk "ArmBox-$VERSION.apk"
+          gh release view "v$VERSION" >/dev/null 2>&1 || \
+            gh release create "v$VERSION" "ArmBox-$VERSION.apk" --target "$GITHUB_SHA" \
+              --title "ArmBox $VERSION" --notes "Rilis ArmBox $VERSION."
 
   desktop-tests:
     runs-on: ubuntu-latest
